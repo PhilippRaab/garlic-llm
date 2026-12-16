@@ -374,7 +374,10 @@ static int api_can_snap(int head) {
 }
 
 // Reads ids[from, to) of the prompt in pieces of API_CHUNK, the last one drawing next_token at temperature temp.
-// Returns 0, 1 if the client left or Circle stopped it (between pieces), or -1 on an engine error.
+// The pieces before it only feed positions: nothing draws their last token, so the engine leaves out the final
+// norm, lm_head, sample and the MTP head's prefill (engine_run_ex with next = NULL), and does not restart the
+// small first batch of a prompt. The pieces stay small so a client that left or Circle stop the reading between
+// them. Returns 0, 1 if the client left or Circle stopped it (between pieces), or -1 on an engine error.
 static int api_read(int fd, int from, int to, float temp) {
     for (int at = from; at < to; at += API_CHUNK) {
         if (at > from && (api_client_gone(fd) || api_chat_step(0))) return 1;
@@ -384,7 +387,10 @@ static int api_read(int fd, int from, int to, float temp) {
 #else
         unsigned sd = seed++;
 #endif
-        if (engine_run(&eng, api_ids + at, k, at, temp, sd, &next_token)) return -1;
+        int last = at + k >= to;
+        if (engine_run_ex(&eng, api_ids + at, k, at, temp, sd, last ? &next_token : NULL,
+                          at > from ? ENGINE_RUN_CONT : 0))
+            return -1;
     }
     return 0;
 }

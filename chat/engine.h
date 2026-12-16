@@ -415,6 +415,12 @@ int engine_ext_ready(const char* assets_dir);
 // temperature 0 = greedy. Returns 0 and the sampled token in *next, or -1 with e->error set.
 // (n >= 4 goes through the layers in batches of up to 32 tokens, shaders/prefill.h, unless e->pf_off.)
 int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed, uint32_t* next);
+// engine_run with flags (ENGINE_RUN_CONT), or with next = NULL: a piece of a prompt more pieces follow, so the
+// token after its last one is not drawn -- the final norm, lm_head, sample, probe_check, t27_rare and the MTP
+// head's prefill are left for the piece that ends the prompt.
+#define ENGINE_RUN_CONT 1   // the piece continues one that ended at pos0: no small first batch (PF_FIRST)
+int engine_run_ex(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed,
+                  uint32_t* next, int flags);
 // Test aid: one pass of n rows as the prompt's batches run it (the last row's logits, temperature 0)
 int engine_rows_pass(Engine* e, const uint32_t* tokens, int n, int pos0, uint32_t* next);
 // The token id of an lm_head row (rows are ids unless lm_head is trimmed: Engine.ids), and the row of a token id
