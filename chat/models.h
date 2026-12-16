@@ -14,7 +14,15 @@
 #pragma once
 
 #define MODELS_DIR "/data/garlic/models"
-#ifdef GARLIC_27B   // (each app its own: the 9B's folders are not the 27B's)
+#if defined(GARLIC_ORNITH_DUAL)
+#ifdef GARLIC_27B
+#define MODEL_LAST_FILE "/data/garlic_model_ornith_dual_27b.txt"
+#else
+#define MODEL_LAST_FILE "/data/garlic_model_ornith_dual.txt"
+#endif
+#elif defined(GARLIC_ORNITH)
+#define MODEL_LAST_FILE "/data/garlic_model_ornith.txt"
+#elif defined(GARLIC_27B)   // (each app its own: the 9B's folders are not the 27B's)
 #define MODEL_LAST_FILE "/data/garlic_model_27b.txt"
 #else
 #define MODEL_LAST_FILE "/data/garlic_model.txt"   // the folder chosen last; empty or missing: the built-in model

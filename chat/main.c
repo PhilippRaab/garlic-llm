@@ -45,7 +45,12 @@
 #define IM_END eng.im_end
 #define THINK 248068u           // Qwen3.5 <think> and </think>: an empty block = answer without thinking
 #define THINK_END 248069u
-#define MODEL_NAME (eng.t27 ? "Ternary Bonsai 2.5 27B" : eng.qwen35 ? (eng.hidden >= 4096 ? "Qwen3.5-9B" : "Qwen3.5-4B") \
+#ifdef GARLIC_ORNITH
+#define MODEL_NAME_9B "Ornith-1.5-9B"
+#else
+#define MODEL_NAME_9B "Qwen3.5-9B"
+#endif
+#define MODEL_NAME (eng.t27 ? "Ternary Bonsai 2.5 27B" : eng.qwen35 ? (eng.hidden >= 4096 ? MODEL_NAME_9B : "Qwen3.5-4B") \
                                                     : "Qwen3-4B")
 // The model in use: the built-in one, or a folder of the models folder (model_choose), whose name is then the model's
 // name on the screen and in the API
@@ -53,7 +58,15 @@ static char model_folder[MODEL_NAME_MAX];
 #define MODEL_SHOWN (model_folder[0] ? model_folder : MODEL_NAME)
 #define MAX_REPLY 3000
 // One log per app (so that opening the other app does not lose this one's log), and the one before it
-#if defined(GARLIC_4B)
+#if defined(GARLIC_ORNITH_DUAL)
+#if defined(GARLIC_27B)
+#define LOG_NAME "/data/ps4ai_log_ornith_dual_27b"
+#else
+#define LOG_NAME "/data/ps4ai_log_ornith_dual"
+#endif
+#elif defined(GARLIC_ORNITH)
+#define LOG_NAME "/data/ps4ai_log_ornith"
+#elif defined(GARLIC_4B)
 #define LOG_NAME "/data/ps4ai_log_4b"
 #elif defined(GARLIC_27B)
 #define LOG_NAME "/data/ps4ai_log_27b"
@@ -71,9 +84,15 @@ static char model_folder[MODEL_NAME_MAX];
 #define DUAL_EBOOT_9B "/app0/eboot.bin"
 #define DUAL_EBOOT_27B "/app0/eboot27.bin"
 #define DUAL_ASSETS_27B ASSETS "/27b"
+#ifdef GARLIC_ORNITH
+#define DUAL_FILE "/data/garlic_ornith_dual.txt"          // "9b" or "27b"; missing: the list at the first start
+#define DUAL_API_FILE "/data/garlic_ornith_dual_api.txt"  // the API was on at the switch: on again after it (then deleted)
+#define DUAL_TRY_FILE "/data/garlic_ornith_dual_try.txt"
+#else
 #define DUAL_FILE "/data/garlic_dual.txt"          // "9b" or "27b"; missing: the list at the first start
 #define DUAL_API_FILE "/data/garlic_dual_api.txt"  // the API was on at the switch: on again after it (then deleted)
-#define DUAL_NAME_9B "Qwen3.5-9B"
+#endif
+#define DUAL_NAME_9B MODEL_NAME_9B
 #define DUAL_NAME_27B "Ternary Bonsai 2.5 27B"
 // an API client's Retry-After: the restart and the other model's loading (measured on a base PS4: ~60 s to the 27B,
 // ~87 s to the 9B), with a few seconds to spare
@@ -2365,7 +2384,13 @@ static void boot_report(void) {
 // the model answers a request the conversation gives way to a note, the header shows the speed and Circle stops the
 // reply, as in the chat; with the stick pushed (scrolling) L3 does nothing.
 
+#if defined(GARLIC_ORNITH_DUAL)
+#define API_FILE "/data/garlic_ornith_dual_api_on.txt"
+#elif defined(GARLIC_ORNITH)
+#define API_FILE "/data/garlic_ornith_api.txt"
+#else
 #define API_FILE "/data/garlic_api.txt"   // "1": the API is on when the app starts (Settings; until 1.20, L3 wrote it)
+#endif
 // L3 is a click of the stick that also scrolls: it counts only while the stick and the D-pad are at rest
 #define PAD_DIRS (ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_DOWN | ORBIS_PAD_BUTTON_LEFT | ORBIS_PAD_BUTTON_RIGHT)
 

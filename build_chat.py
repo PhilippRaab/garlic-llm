@@ -44,14 +44,23 @@ OUT = ROOT / "build" / "chat"
 PKGDIR = OUT / "pkg"
 B27 = "--27b" in sys.argv
 DUAL = "--dual" in sys.argv
+ORNITH = "--ornith" in sys.argv
 if DUAL and (B27 or "--4b" in sys.argv):
     sys.exit("--dual is the package with the 9B and the 27B: not with --27b or --4b")
+if ORNITH and (B27 or "--4b" in sys.argv):
+    sys.exit("--ornith is the Ornith-1.5-9B package (alone or with --dual): not with --27b or --4b")
 if "--4b" in sys.argv:
     TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic LLM 4B", "1.17", "PSAI00002", "02"
     REMOTE = "/data/pkg/Garlic-LLM-4B.pkg"
 elif B27:
     TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic LLM 27B", "1.22", "PSAI00027", "27"
     REMOTE = "/data/pkg/Garlic-LLM-27B.pkg"
+elif ORNITH and DUAL:
+    TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic Ornith Dual", "1.22", "PSAI00016", "16"
+    REMOTE = "/data/pkg/Garlic-Ornith-Dual.pkg"
+elif ORNITH:
+    TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic Ornith 9B", "1.22", "PSAI00015", "15"
+    REMOTE = "/data/pkg/Garlic-Ornith-9B.pkg"
 else:
     # the 9B alone is "Garlic LLM 9B"; the package with both, which takes its place under the same title ID, is the
     # plain "Garlic LLM": the home screen's name says which one is installed
@@ -130,6 +139,10 @@ def compile_all(b27=B27, flex=FLEX_MIB, lean="--no-lean" not in sys.argv, objdir
     jobs = []
     for src in SOURCES:
         model = ["-DGARLIC_4B"] if "--4b" in sys.argv else ["-DGARLIC_27B"] if b27 else []
+        if ORNITH:
+            model.append("-DGARLIC_ORNITH")
+            if DUAL:
+                model.append("-DGARLIC_ORNITH_DUAL")
         if b27 and lean:
             model.append("-DGARLIC_LEAN")
         if flex:

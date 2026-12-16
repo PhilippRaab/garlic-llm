@@ -21,7 +21,13 @@
 #include "ui.h"
 
 #define API_ASSETS "/app0/assets"
+#if defined(GARLIC_ORNITH_DUAL)
+#define API_KEY_FILE "/data/garlic_ornith_dual_api_key.txt"
+#elif defined(GARLIC_ORNITH)
+#define API_KEY_FILE "/data/garlic_ornith_api_key.txt"
+#else
 #define API_KEY_FILE "/data/garlic_api_key.txt"   // optional: if it holds a key, requests need "Authorization: Bearer <key>"
+#endif
 #define API_DRAIN (16 << 20)      // the most of a refused body that is read and dropped (see drain)
 
 // Socket constants that the SDK's headers do not name (the BSD values the console's libSceNet uses)

@@ -67,7 +67,17 @@ static uint32_t api_pin_ids[API_IDS];    // the ids the second state stands for
 static int api_pin_n;                    // how many (0: none); the engine's pin_n says whether it still stands
 // The conversation on the disk. main.c sets the four numbers from /data/garlic_conv.txt before the first request.
 #ifndef API_CONV_PREFIX
+#if defined(GARLIC_ORNITH_DUAL)
+#ifdef GARLIC_27B
+#define API_CONV_PREFIX "/data/garlic_ornith_dual_conv27"
+#else
+#define API_CONV_PREFIX "/data/garlic_ornith_dual_conv"
+#endif
+#elif defined(GARLIC_ORNITH)
+#define API_CONV_PREFIX "/data/garlic_ornith_conv"
+#else
 #define API_CONV_PREFIX "/data/garlic_conv"   // its files: garlic_conv0.pt, garlic_conv0.kv, ... garlic_conv.use
+#endif
 #endif
 static int api_conv_reserve = 1024;      // MiB of the disk that stay free whatever is kept
 static int api_conv_slots = 2;           // conversations kept at most (0: nothing is kept on the disk)
