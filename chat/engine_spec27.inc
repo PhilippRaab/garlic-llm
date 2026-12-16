@@ -316,6 +316,17 @@ static __attribute__((unused)) void spec_prefill(Engine* e, uint64_t stage, uint
     s->drafted = 0, s->n_d = 0;
 }
 
+static int s27_fuse(const Engine* e, uint32_t idx) {
+    return e->t[idx].fmt >= 16 && e->t[idx].fmt <= 20 && !(e->tf32 && e->tf32[idx]);
+}
+
+static void s27_normproj(Engine* e, uint32_t idx, uint64_t nw, uint32_t n) {
+    int nf = s27_fuse(e, idx) ? pf_norm_fuse(e, idx) : 0;
+    if (!nf)
+        dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, nw, e->pf_xn, e->hidden, (double)e->eps), n, 256);
+    pfproj(e, idx, e->pf_a, n, 0, nf, nw);
+}
+
 // The pass: the token and K drafts (their embeddings in e->staging rows 0..K) as n = K + 1 rows at pos. prefill()'s
 // arithmetic, but: the Gated DeltaNet stores its state after row 0 only (the drafts' rows keep their inputs in raw /
 // xs for the commit), and every row gets its final norm (Hc rows 1..n), its logits (L) and its draw (e->last[row],
@@ -334,8 +345,8 @@ static void spec27_rows(Engine* e, uint32_t n, uint32_t pos0, float inv_temp, ui
         int full = e->full_mask >> i & 1;
         uint32_t mlp = b + (full ? 6 : 8);
         uint64_t kc = e->kc[i], vc = e->vc[i];
-        dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, b), e->pf_xn, H, eps), n, 256);
         if (!full) {
+            dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, b), e->pf_xn, H, eps), n, 256);
             uint32_t ld = s->ld, cn = (uint32_t)e->conv_n, vd = e->n_vh * e->dv;
             uint64_t x1 = e->pf_a + (uint64_t)ld * 4, raw = s->raw + (uint64_t)li * S27_KMAX * cn * 4;
             uint64_t xs = s->xs + (uint64_t)li * S27_KMAX * ld * 4;
@@ -359,16 +370,20 @@ static void spec27_rows(Engine* e, uint32_t n, uint32_t pos0, float inv_temp, ui
             li++;
         } else {
             uint32_t ld = e->t[b + 4].rows, nq = e->n_heads * e->head_dim;
-            mmr(e, b + 4, e->pf_xn, e->pf_a, n, 0);
+            s27_normproj(e, b + 4, W(e, b), n);
             t27_attn(e, i, e->pf_a, ld, W(e, b + 2), W(e, b + 3), kc, vc, pos0, n, ld, e->pf_h, nq);
             uint64_t gate = e->pf_a + (uint64_t)(e->n_heads + 2 * e->n_kv) * e->head_dim * 4;
             dispatch(e, e->k_sigr, args(e, "ppuuu", e->pf_h, gate, nq, ld, n), (n * nq + 255) / 256, 256);
             mmr(e, b + 5, e->pf_h, e->pf_x, n, 1);
         }
-        dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, b + 1), e->pf_xn, H, eps), n, 256);
-        mmr(e, mlp, e->pf_xn, e->pf_a, n, 0);
-        dispatch(e, e->k_silur, args(e, "ppuu", e->pf_a, e->pf_h, e->inter, n), (n * e->inter + 255) / 256, 256);
-        mmr(e, mlp + 1, e->pf_h, e->pf_x, n, 1);
+        s27_normproj(e, mlp, W(e, b + 1), n);
+        if (s27_fuse(e, mlp + 1) && e->t[mlp + 1].cols == e->inter && e->t[mlp].rows == 2 * e->inter) {
+            t27_tl4r_f(e, mlp + 1, e->pf_a, e->pf_x, n, 1, e->t[mlp + 1].rows, 0, 2, (uint64_t)0, 0.0,
+                       e->t[mlp].rows);
+        } else {
+            dispatch(e, e->k_silur, args(e, "ppuu", e->pf_a, e->pf_h, e->inter, n), (n * e->inter + 255) / 256, 256);
+            mmr(e, mlp + 1, e->pf_h, e->pf_x, n, 1);
+        }
     }
     uint64_t h1 = s->Hc + (uint64_t)(1 + m) * H * 4;
     double min_gap = inv_temp > 0.0f ? 2.9957 / inv_temp : 0.0;
