@@ -144,7 +144,7 @@ static int attn_long_go(Engine* e, const GpuKernel* const* K, int windowed, uint
     const GpuKernel* k = NULL;
     for (int i = 0; i < AK_N; i++) {
         if (opt[i].gq != gq || !K[opt[i].slot]) continue;
-        if (opt[i].slot == AK_R4H4 && (n < 8 || windowed || g_attn.fmt || !engine_is_9b(e))) continue;
+        if (opt[i].slot == AK_R4H4) continue;   // 148 VGPRs (1 wave/SIMD) hurts Neo occupancy vs r3h4 (124 VGPRs, 2 w/SIMD)
         uint32_t cost = (n + opt[i].nr - 1) / opt[i].nr * (gq / opt[i].nh) * opt[i].valu;
         if (cost < best) best = cost, k = K[opt[i].slot], nr = opt[i].nr, nh = opt[i].nh;
     }

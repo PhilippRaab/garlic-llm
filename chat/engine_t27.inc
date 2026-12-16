@@ -346,7 +346,6 @@ static void t27_tl4r_f(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t
     uint32_t R = rows && rows < t->rows ? rows : t->rows, all_tiles = (t->rows + 63) / 64;
     uint32_t K = t->cols, ntiles = (R + 63) / 64, per = 64 * e->tl4_waves * e->tl4_rpl;   // (ntiles: the grid's)
     uint32_t groups = (ntiles * 64 + per - 1) / per, base_split = t27_split(groups, 0);
-    int neo = e->neo && n >= 4 && !rows;
     // (8-bit scales: a byte per (tile, block, row), then one float per row of the padded tiles; 4-bit: a nibble,
     // then the rows' largest and the 16 multipliers)
     uint64_t srow = t->fmt == 19 ? w + t->scales + (uint64_t)all_tiles * (K / 128) * 64
@@ -364,28 +363,27 @@ static void t27_tl4r_f(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t
         if (idx == e->head_idx && e->n_groups)   // (the input of lm_head's rows on the disk, t27_rare)
             dispatch(e, e->k_had, args(e, "pppuuu", X, t27_signs(e, K), e->xr, K, K, K), K / 1024, 256);
     }
-    // Base PS4 keeps the original split and grouping. Neo prefill splits by the actual kernel's row groups.
+    // Keep high-occupancy n=6 (56 VGPRs) / n=4 (44 VGPRs) with base_split on Neo so split=1 matrices avoid k_tsum
+    // overhead and benefit from dispatch_nobarrier (measured on PS4 Pro: n=8 r2 at 96 VGPRs + 72-group split regressed
+    // cold prefill by ~3%).
     uint32_t g = 0, nt;
-    int v8 = e->k_tl4m8[1] && (!e->k_tl4m8[0] || (ntiles + 15) / 16 * T27_MAX_SPLIT >= T27_NEO_GROUPS);
     if (!f32 && t->fmt == 20 && e->k_tl4x[0] && e->k_tl4m[0] && n >= 4)
-        g = neo && e->k_tl4m8[v8] ? 8 : base_split <= 2 ? 6 : base_split <= 6 ? 4 : 0;
-    // Keep the old lone-token path for remainders, but don't break up a full run of octets.
-    uint32_t paired = g ? n - (n % 3 == 1 && (g != 8 || n % 8)) : 0;
+        g = base_split <= 2 ? 6 : base_split <= 6 ? 4 : 0;
+    uint32_t paired = g ? n - (n % 3 == 1) : 0;
     for (uint32_t t0 = 0; t0 < n; t0 += nt) {
         uint32_t waves = e->tl4_waves, rpl = e->tl4_rpl;
         nt = t0 < paired ? t27_take(paired - t0, g) : n - t0 < 3 ? n - t0 : 3;
         uint64_t y = Y + (uint64_t)t0 * ldy * 4;
         const GpuKernel* k = nt > 3 ? NULL : f32 ? e->k_tl4f[t->fmt - 16][nt - 1] : e->k_tl4[t->fmt - 16][nt - 1];
         if (!f32 && t->fmt == 20 && e->k_tl4x[0]) {
-            if (nt == 8) k = e->k_tl4m8[v8], rpl = v8 ? 2 : 1;
-            else if (nt == 6) k = e->k_tl4m[0], waves = 16;
+            if (nt == 6) k = e->k_tl4m[0], waves = 16;
             else if (nt == 4) k = e->k_tl4m[1];
             else if (nt > 1) k = e->k_tl4x[nt - 1];
             else if (base_split >= 3 || (base_split == 2 && R < 16000)) k = e->k_tl4pg[1], waves = 4;   // (and qkv)
             else k = e->k_tl4pg[0];
         }
         uint32_t per_k = 64 * waves * rpl, groups_k = (ntiles * 64 + per_k - 1) / per_k;
-        uint32_t split = neo && nt > 1 ? t27_split(groups_k, 1) : base_split;
+        uint32_t split = base_split;
         // Split chunks write their parts to the one scratch yp27 and tern_sum reads them, so they keep their
         // barriers (and the next chunk's parts may not overwrite yp27 before tern_sum ran). A split of 1 writes
         // only the chunk's own rows of Y, disjoint from every other chunk's: no barrier between the chunks, one

@@ -825,7 +825,7 @@ layout:;   // (again from here with 16K when 32K leaves too little)
         }
     }
 
-    if (e->pf && prefill_wy_kernel(e)) {
+    if (e->pf && !(e->k_deltar_split && e->k_deltar_norm) && prefill_wy_kernel(e)) {
         uint64_t need = (uint64_t)e->n_vh * (4 * WY_ROWS * 128 + 128 * 128) * sizeof(float);
         uint64_t off = (e->next + 255) & ~255ull;
         if (need <= (8ull << 20) && off + need + ((uint64_t)eng_tail_mb << 20) <= e->mem_size)
@@ -1297,7 +1297,8 @@ static void pfproj(Engine* e, uint32_t idx, uint64_t Y, uint32_t n, uint32_t acc
 static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t n, uint32_t pos0, int sample,
                     float inv_temp, uint32_t seed) {
     uint32_t H = e->hidden;
-    const GpuKernel* wy = n >= WY_ROWS && e->pf_wy ? prefill_wy_kernel(e) : NULL;
+    const GpuKernel* wy =
+        !(e->k_deltar_split && e->k_deltar_norm) && n >= WY_ROWS && e->pf_wy ? prefill_wy_kernel(e) : NULL;
     const GpuKernel* deltar = wy ? wy : e->state8 ? e->k_deltar_q8 : e->state16 ? e->k_deltar_h : e->k_deltar;
     if (e->cpu_embed) {
         dispatch(e, e->k_copy, args(e, "ppu", stage, e->pf_x, n * H), n * H / 256, 256);
