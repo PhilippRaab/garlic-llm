@@ -334,8 +334,11 @@ static uint32_t t27_take(uint32_t m, uint32_t g) {
 // frequent rows (engine_spec27.inc). Only the grid shrinks to those rows' tiles: the kernel is still told the whole
 // tensor's tiles, because that is where it finds the 16 multipliers of 4-bit scales (after every tile's rows); told
 // the tiles of `rows`, it took 16 rows' largest scales for them.
-static void t27_tl4r(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc, uint32_t ldy,
-                     uint32_t rows) {
+// mode / nw / eps / xstride as had_q8 (shaders/tern.h): 0 plain (X rows of xstride floats, xstride = K), 1 with the
+// rmsnorm of weights nw folded in (the rows of X are the UNNORMALIZED input), 2 with X the gate | up rows of the
+// SiLU product. The fused modes write no float rows: only correct when nothing else reads them.
+static void t27_tl4r_f(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc, uint32_t ldy,
+                       uint32_t rows, uint32_t mode, uint64_t nw, double eps, uint32_t xstride) {
     const Tensor* t = &e->t[idx];
     uint64_t w = W(e, idx), bits = 0;
     uint32_t R = rows && rows < t->rows ? rows : t->rows, all_tiles = (t->rows + 63) / 64;
@@ -350,11 +353,11 @@ static void t27_tl4r(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n
         if (e->sign_w[i] == K) bits = e->had_bits + (uint64_t)e->sign_bits_off[i] * 4;
     int f32 = e->tf32 && e->tf32[idx];
     if (f32) {
-        dispatch(e, e->k_hf32, args(e, "pppppuufu", X, (uint64_t)0, bits, (uint64_t)0, e->xr, K, 0u, 0.0, K),
+        dispatch(e, e->k_hf32, args(e, "pppppuufu", X, nw, bits, (uint64_t)0, e->xr, K, mode, eps, xstride),
                  K / 1024 * n, 256);
     } else {
         dispatch(e, e->k_hq8,
-                 args(e, "pppppppuufu", X, (uint64_t)0, bits, (uint64_t)0, e->q8, e->qdx, e->qxs, K, 0u, 0.0, K),
+                 args(e, "pppppppuufu", X, nw, bits, (uint64_t)0, e->q8, e->qdx, e->qxs, K, mode, eps, xstride),
                  K / 1024 * n, 256);
         if (idx == e->head_idx && e->n_groups)   // (the input of lm_head's rows on the disk, t27_rare)
             dispatch(e, e->k_had, args(e, "pppuuu", X, t27_signs(e, K), e->xr, K, K, K), K / 1024, 256);
@@ -404,6 +407,11 @@ static void t27_tl4r(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n
         }
     }
     dispatch_barrier(e);   // one for all the chunks: whatever reads Y next needs every one of them done
+}
+
+static void t27_tl4r(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc, uint32_t ldy,
+                     uint32_t rows) {
+    t27_tl4r_f(e, idx, X, Y, n, acc, ldy, rows, 0, (uint64_t)0, 0.0, e->t[idx].cols);
 }
 
 static void t27_tl4(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc, uint32_t ldy) {

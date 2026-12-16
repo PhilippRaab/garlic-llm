@@ -206,6 +206,7 @@ typedef struct {
     int tq;
     uint64_t tq_tab;              // 40 words for the kernels: levels, boundaries, sign bits (pc/turboquant.py)
     const GpuKernel *k_qk_tq, *k_attn_tq, *k_comb_tq;
+    const GpuKernel *k_qk_tqr;             // qk_rope_cache_tq_rows (verify.h): all a batch's rows in one dispatch
     // With TurboQuant the context is 16K: positions 0..8191 in the cache block, 8192..16383 at tq_split bytes
     // further, inside kv_hi (so while kv_hi is lent the context is 8K, lend_ctx). With tq32, 32K: four blocks of 8192
     // positions, tq_split bytes apart; kv_hi is the second one and the beginning of the third.
@@ -237,6 +238,7 @@ typedef struct {
     uint64_t pf_x, pf_xn, pf_a, pf_h;
     const GpuKernel *k_mm4r, *k_mm3r, *k_rmsr, *k_silur, *k_sigr, *k_convr, *k_deltar;
     const GpuKernel *k_deltar_split, *k_deltar_norm;  // optional Neo prefill pair for the model's state format
+    const GpuKernel *k_rmsq8, *k_siluq8, *k_sigq8;   // norm / SiLU / gate straight to int8 (verify.h), when in kernels.bin
     double pf_seconds;            // GPU time of the last batched prompt (diagnostics)
     uint64_t submit_tsc;          // when the last submission went to the GPU (submit_go)
     // the fastest product kernel for each matrix shape, timed at start-up (engine.c mm_tune): [0] for batches of
