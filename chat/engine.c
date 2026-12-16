@@ -56,7 +56,11 @@ int eng_lean;
 #define PF_ROWS 32              // prompt tokens per batch (shaders/prefill.h; at most STEPS_PER_SUBMIT staging rows)
 #define ALIGN_2MB (2ull << 20)
 #define ATT_BLOCK 64            // ATT_BLOCK in shaders/attn.h (MAX_SEQ comes from model.idx)
-#define ROW_CACHE 4096          // embedding rows kept in memory (power of two)
+#define ROW_CACHE 32768         // 27B Neo: 35 MiB of packed rows, plus 128 KiB of tags
+#define ROW_CACHE_SMALL 4096   // base PS4, tight system RAM, or the 9B sharing system RAM with voice
+#if (ROW_CACHE & (ROW_CACHE - 1)) || (ROW_CACHE_SMALL & (ROW_CACHE_SMALL - 1))
+#error Embedding row cache sizes must be powers of two
+#endif
 #define SWAR_SPLIT_ROWS 12416   // split-K (partial sums) only for matrices up to this many rows
 
 void say(const char* fmt, ...);   // main.c
@@ -181,6 +185,13 @@ int engine_ext_ready(const char* dir) {
 
 static uint64_t gpu_limit(const Engine* e) {
     return e->t27 && e->pin_buf ? e->pin_buf - (uint64_t)(uintptr_t)e->mem : e->mem_size;
+}
+
+static size_t flexible_available(void) {
+    extern int32_t flex_available_size(size_t*) __asm__("sceKernelAvailableFlexibleMemorySize");
+    size_t avail = 0;
+    flex_available_size(&avail);
+    return avail;
 }
 
 static uint64_t gpu_alloc(Engine* e, uint64_t size) {
@@ -824,14 +835,26 @@ layout:;   // (again from here with 16K when 32K leaves too little)
     }
     if (e->cpu_embed) {   // the input embedding stays in the file; keep it open and cache rows
         const Tensor* t = &e->t[0];
+        size_t row_bytes = t->fmt == 10 ? t->cols / 128 * 28 : t->cols / 2 + t->cols / 16;
+        uint32_t slots = ROW_CACHE_SMALL;
+        if (e->t27 && e->neo_hw && flexible_available() >=
+            (uint64_t)ROW_CACHE * (row_bytes + sizeof(*e->row_tag)) + (16u << 20))
+            slots = ROW_CACHE;
         e->fd = open(e->weights_path, O_RDONLY);
-        e->row_cache = malloc((size_t)ROW_CACHE * (t->fmt == 10 ? t->cols / 128 * 28 : t->cols / 2 + t->cols / 16));
-        e->row_tag = malloc(ROW_CACHE * sizeof(int32_t));
+        for (;;) {
+            e->row_cache = row_bytes && slots <= SIZE_MAX / row_bytes ? malloc(slots * row_bytes) : NULL;
+            e->row_tag = malloc(slots * sizeof(*e->row_tag));
+            if ((e->row_cache && e->row_tag) || slots == ROW_CACHE_SMALL) break;
+            free(e->row_cache);
+            free(e->row_tag);
+            slots = ROW_CACHE_SMALL;
+        }
         if (e->fd < 0 || !e->row_cache || !e->row_tag) {
             fail(e, "cannot set up the embedding rows");
             return -1;
         }
-        for (int i = 0; i < ROW_CACHE; i++) e->row_tag[i] = -1;
+        e->row_mask = slots - 1;
+        for (uint32_t i = 0; i < slots; i++) e->row_tag[i] = -1;
         if (e->rowtab) rows_load(e, progress, user);
     }
     if (e->t27 && t27_setup(e)) return -1;
@@ -847,7 +870,7 @@ layout:;   // (again from here with 16K when 32K leaves too little)
 static int fetch_row(Engine* e, uint32_t tok, float* dst) {
     if (e->t27) return t27_fetch_row(e, tok, dst);
     const Tensor* t = &e->t[0];
-    uint32_t cols = t->cols, rb = cols / 2 + cols / 16, slot = tok & (ROW_CACHE - 1);
+    uint32_t cols = t->cols, rb = cols / 2 + cols / 16, slot = tok & e->row_mask;
     uint8_t* row = e->row_cache + (size_t)slot * rb;
     if (e->row_tag[slot] != (int32_t)tok) {
         int32_t res = rows_slot(e, tok);
@@ -2261,8 +2284,7 @@ int asr_transcribe(Engine* e, const float* audio, int n, char* text, int max) {
 void say(const char* fmt, ...);
 
 int engine_flex_test(Engine* e) {
-    size_t avail = 0;
-    ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&avail);
+    size_t avail = flexible_available();
     say("flex: available %u MiB; GPU memory used %u of %u MiB", (unsigned)(avail >> 20), (unsigned)(e->next >> 20),
         (unsigned)(e->mem_size >> 20));
     const size_t sz = 64ull << 20;

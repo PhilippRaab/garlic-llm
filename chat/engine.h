@@ -175,6 +175,7 @@ typedef struct {
     int fd;                 // the weights file, kept open for those rows
     uint8_t* row_cache;     // direct-mapped cache of embedding rows
     int32_t* row_tag;
+    uint32_t row_mask;
     uint64_t staging;       // one dequantized row per step of a submission (GPU memory)
     char weights_path[129];
     uint64_t weights_size;
