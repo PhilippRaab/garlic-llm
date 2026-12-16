@@ -95,16 +95,31 @@ static void logk(Engine* e, const char* name, uint32_t a, uint32_t b) {
     dispatch(e, kernel_opt(e, name), 0, 1, 1);
 }
 static void mmr(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc) {
-    (void)X, (void)Y, (void)acc;
-    logk(e, "mm", idx, n);
+    test_args("uuppu", idx, n, X, Y, acc);
+    dispatch(e, kernel_opt(e, "mm"), 0, 1, 1);
+}
+static int pf_norm_fuse(Engine* e, uint32_t idx) {
+    return e->t[idx].fmt >= 16 && e->t[idx].fmt <= 20 && e->t[idx].cols == e->hidden ? 2 : 0;
+}
+static void t27_tl4r_f(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc,
+                       uint32_t ldy, uint32_t rows, uint32_t mode, uint64_t nw, double eps, uint32_t stride) {
+    test_args("uppuuuuupfu", idx, X, Y, n, acc, ldy, rows, mode, nw, eps, stride);
+    dispatch(e, kernel_opt(e, "fused"), 0, 1, 1);
+}
+static void pfproj(Engine* e, uint32_t idx, uint64_t Y, uint32_t n, uint32_t acc, int nf, uint64_t nw) {
+    if (nf == 2)
+        t27_tl4r_f(e, idx, e->pf_x, Y, n, acc, e->t[idx].rows, 0, 1, nw, e->eps, e->hidden);
+    else
+        mmr(e, idx, e->pf_xn, Y, n, acc);
 }
 static void t27_mm(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc, uint32_t ldy) {
-    (void)X, (void)Y, (void)acc, (void)ldy;
-    logk(e, "mm", idx, n);
+    (void)ldy;
+    mmr(e, idx, X, Y, n, acc);
 }
 static void t27_small(Engine* e, uint32_t idx, uint64_t X, uint32_t ldx, uint64_t Y, uint32_t ldy, uint32_t n) {
-    (void)X, (void)ldx, (void)Y, (void)ldy;
-    logk(e, "small", idx, n);
+    (void)ldx, (void)Y, (void)ldy;
+    test_args("uup", idx, n, X);
+    dispatch(e, kernel_opt(e, "small"), 0, 1, 1);
 }
 static void t27_tl4r(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc, uint32_t ldy,
                      uint32_t rows) {
@@ -271,10 +286,12 @@ static void gpu_runs(Engine* e) {
 static Engine e;
 static Tensor tt[64];
 static uint32_t lbase[8];
+static uint64_t kc[4], vc[4];
 static uint32_t setup_rows = 32;   // the prompt's batches: 32 tokens, or 64 on a PS4 Pro in Neo mode (neo.h)
 
 static void setup(void) {
     memset(&e, 0, sizeof(e));
+    memset(tt, 0, sizeof(tt));
     e.t27 = 1, e.whole = 1, e.state8 = 1, e.pf = 1, e.cpu_embed = 1, e.gdn_n = 11, e.rope_free = 1;
     e.hidden = 256, e.inter = 512, e.n_heads = 12, e.n_kv = 2, e.head_dim = 256, e.n_kh = 2, e.n_vh = 6, e.dk = 128;
     e.dv = 128, e.conv_n = 2 * 2 * 128 + 6 * 128, e.pf_rows = setup_rows, e.kv_kbits = 3, e.kv_vbits = 3, e.eps = 1e-6f;
@@ -288,9 +305,10 @@ static void setup(void) {
     e.head_idx = 39, tt[39].rows = 60032, e.head_res = 60000;
     tt[40 + M27_QKV].rows = 7168;
     e.mem = arena, e.mem_size = sizeof(arena), e.next = 0;
-    e.kc = calloc(4, 8), e.vc = calloc(4, 8);
+    e.kc = kc, e.vc = vc;
     e.last = gpu_alloc(&e, 256), e.staging = gpu_alloc(&e, 64 * 256 * 4), e.logits = gpu_alloc(&e, 60032 * 4);
-    e.pf_x = e.pf_xn = e.pf_a = e.pf_h = e.history = gpu_alloc(&e, 4096);
+    e.pf_x = gpu_alloc(&e, 4096), e.pf_xn = gpu_alloc(&e, 4096), e.pf_a = gpu_alloc(&e, 4096);
+    e.pf_h = gpu_alloc(&e, 4096), e.history = gpu_alloc(&e, 4096);
     e.k_rmsr = kernel_opt(&e, "rmsr"), e.k_copy = kernel_opt(&e, "copy"), e.k_sigr = kernel_opt(&e, "sigr");
     e.k_silur = kernel_opt(&e, "silur"), e.k_convr = kernel_opt(&e, "conv_silu_rows");
     e.k_deltar_q8 = kernel_opt(&e, "delta_rows_q8"), e.k_sample = kernel_opt(&e, "sample");
@@ -341,6 +359,61 @@ static int prompt_after(uint32_t pos0, uint32_t n) {
     spec_prefill(&e, e.staging, n, pos0);
     submit_wait(&e);
     return g27.pend == 0 && g27.drafted == 0 && head_next == (int)(pos0 + n - 1);
+}
+
+static void test_verify_fusion(void) {
+    setup();
+    uint8_t tf32[64] = {0};
+    e.tf32 = tf32;
+    for (uint32_t fmt = 15; fmt <= 22; fmt++) {
+        int fuse = fmt >= 16 && fmt <= 20;
+        for (uint32_t i = 0; i < e.n_layers; i++) {
+            uint32_t b = lbase[i], full = e.full_mask >> i & 1, proj = b + (full ? 4 : 2);
+            uint32_t mlp = b + (full ? 6 : 8);
+            tt[b].gpu = 1000 + b, tt[b + 1].gpu = 1001 + b;
+            tt[proj].fmt = tt[mlp].fmt = tt[mlp + 1].fmt = fmt >= 21 ? 20 : fmt;
+            tt[proj].cols = tt[mlp].cols = e.hidden, tt[mlp].rows = 2 * e.inter;
+            tt[mlp + 1].cols = e.inter, tt[mlp + 1].rows = e.hidden;
+            tf32[proj] = tf32[mlp] = tf32[mlp + 1] = fmt == 21;
+            if (fmt == 22) tt[proj].cols--, tt[mlp].cols--, tt[mlp + 1].cols--;
+        }
+        begin(&e);
+        spec27_rows(&e, 3, 40, 1.0f, SEED0 + 40, 0);
+        int norm = 0, silu = 0, mode1 = 0, mode2 = 0, small = 0, mm_xn = 0, mm_mlp_h = 0;
+        for (int d = 0; d < ndisp; d++) {
+            const Disp* x = &dlog[d];
+            norm += !strcmp(x->k, "rmsr");
+            silu += !strcmp(x->k, "silur");
+            if (!strcmp(x->k, "small")) {
+                small++;
+                CHECK(x->v[2] == e.pf_xn && x->v[1] == 3);
+            }
+            if (!strcmp(x->k, "mm")) {
+                mm_xn += x->v[2] == e.pf_xn;
+                for (uint32_t i = 0; i < e.n_layers; i++)
+                    if (x->v[0] == lbase[i] + ((e.full_mask >> i & 1) ? 7 : 9))
+                        mm_mlp_h += x->v[2] == e.pf_h && x->v[3] == e.pf_x && x->v[4] == 1;
+            }
+            if (strcmp(x->k, "fused")) continue;
+            CHECK(x->v[3] == 3 && x->v[5] == tt[x->v[0]].rows && x->v[6] == 0);
+            if (x->v[7] == 1) {
+                mode1++;
+                uint32_t idx = (uint32_t)x->v[0], w = idx == lbase[3] + 4 ? lbase[3] : 0;
+                for (uint32_t i = 0; i < e.n_layers; i++)
+                    if (idx == lbase[i] + ((e.full_mask >> i & 1) ? 6 : 8)) w = lbase[i] + 1;
+                CHECK(w && x->v[8] == W(&e, w) && x->v[1] == e.pf_x && x->v[2] == e.pf_a && !x->v[4] &&
+                      x->v[10] == e.hidden);
+            } else {
+                mode2++;
+                CHECK(x->v[7] == 2 && x->v[8] == 0 && x->v[1] == e.pf_a && x->v[2] == e.pf_x && x->v[4] == 1 &&
+                      x->v[10] == 2 * e.inter);
+            }
+        }
+        CHECK(small == 3 && norm == (fuse ? 4 : 9) && silu == (fuse ? 0 : 4));
+        CHECK(mode1 == (fuse ? 5 : 0) && mode2 == (fuse ? 4 : 0));
+        CHECK(mm_xn == (fuse ? 3 : 8) && mm_mlp_h == (fuse ? 0 : 4));
+    }
+    e.tf32 = NULL;
 }
 
 int main(void) {
@@ -537,6 +610,7 @@ int main(void) {
                pro_ok ? "the head's buffers take them whole, every pair through the head" : "FAILED");
     }
     CHECK(seed_errors == 0 && commit_errors == 0 && head_errors == 0);
+    test_verify_fusion();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }
