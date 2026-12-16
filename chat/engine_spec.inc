@@ -103,7 +103,7 @@ static int spec_fetch(Engine* e, uint32_t tok) {
     Spec* s = &g_spec;
     double t0 = (double)sceKernelReadTsc() / e->tsc_freq;
     s->rows++;
-    s->rows_disk += e->row_tag[tok & (ROW_CACHE - 1)] != (int32_t)tok && rows_slot(e, tok) < 0;
+    s->rows_disk += e->row_tag[tok & e->row_mask] != (int32_t)tok && rows_slot(e, tok) < 0;
     int r = fetch_row(e, tok, (float*)(uintptr_t)e->staging);
     s->rows_secs += (double)sceKernelReadTsc() / e->tsc_freq - t0;
     return r;

@@ -30,7 +30,7 @@
 #include "engine.h"
 
 // ---- stubs for what engine.c gives the included file ----
-#define ROW_CACHE 64
+#define ROW_CACHE 32768
 static int fails, checks;
 #define CHECK(c)                                                              \
     do {                                                                      \
@@ -234,6 +234,9 @@ int main(int argc, char** argv) {
     static uint8_t rows[VOCAB][H / 128 * 28];
     static float vals[VOCAB][H];
     for (int r = 0; r < VOCAB; r++) random_row(rows[r], vals[r], H), fwrite(rows[r], 1, sizeof(rows[r]), f);
+    const uint32_t high_tok = ROW_CACHE - 1, low_tok = high_tok & 4095;
+    CHECK(fseek(f, low_tok * sizeof(rows[0]), SEEK_SET) == 0 && fwrite(rows[7], 1, sizeof(rows[7]), f) == sizeof(rows[7]));
+    CHECK(fseek(f, high_tok * sizeof(rows[0]), SEEK_SET) == 0 && fwrite(rows[8], 1, sizeof(rows[8]), f) == sizeof(rows[8]));
     fclose(f);
     e.fd = open(path, O_RDONLY | O_BINARY);
     t[0].off = 0, t[0].cols = H, t[0].rows = VOCAB;
@@ -243,6 +246,7 @@ int main(int argc, char** argv) {
     e.emb_tmp = malloc(H * 4);
     e.row_cache = malloc(ROW_CACHE * (H / 128 * 28));
     e.row_tag = malloc(ROW_CACHE * 4);
+    e.row_mask = ROW_CACHE - 1;
     for (int i = 0; i < ROW_CACHE; i++) e.row_tag[i] = -1;
     {
         static float got[H], z[H];
@@ -256,6 +260,8 @@ int main(int argc, char** argv) {
         double h5 = 0;
         for (int j = 0; j < 1024; j++) h5 += (__builtin_popcount(5 & j) & 1 ? -1.0 : 1.0) / 32 * vals[7][j];
         CHECK(fabs(got[5] - h5 * signs[5]) < 1e-5);
+        CHECK(t27_fetch_row(&e, low_tok, got) == 0 && t27_fetch_row(&e, high_tok, got) == 0);
+        CHECK(e.row_tag[low_tok] == (int32_t)low_tok && e.row_tag[high_tok] == (int32_t)high_tok);
     }
     // 4. lm_head: rows 0..RES-1 "in GPU memory", the rest on the disk in G groups (records after lm_head: t[2..])
     e.t27_extra = 1;

@@ -439,7 +439,7 @@ static void t27_fwht(float* x, uint32_t n, uint32_t block) {
 // then h = D (H z) into dst.
 static int t27_fetch_row(Engine* e, uint32_t tok, float* dst) {
     const Tensor* t = &e->t[0];
-    uint32_t cols = t->cols, rb = T27_ROW_BYTES(cols), slot = tok & (ROW_CACHE - 1);
+    uint32_t cols = t->cols, rb = T27_ROW_BYTES(cols), slot = tok & e->row_mask;
     uint8_t* row = e->row_cache + (size_t)slot * rb;
     if (e->row_tag[slot] != (int32_t)tok) {
         if (pread(e->fd, row, rb, (off_t)(t->off + (uint64_t)tok * rb)) != (ssize_t)rb) {
