@@ -91,6 +91,8 @@ static uint64_t t27_yp27_bytes(const Engine* e);
 static int t27_setup(Engine* e);
 static int t27_fetch_row(Engine* e, uint32_t tok, float* dst);
 static void t27_mm(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc, uint32_t ldy);
+static void t27_tl4r_f(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc, uint32_t ldy,
+                       uint32_t rows, uint32_t mode, uint64_t nw, double eps, uint32_t xstride);
 static void t27_small(Engine* e, uint32_t idx, uint64_t X, uint32_t ldx, uint64_t Y, uint32_t ldy, uint32_t n);
 static int t27_rare(Engine* e, float inv_temp, uint32_t seed, float min_gap);
 static uint32_t t27_act_mode(const char* s, size_t n);
@@ -365,6 +367,7 @@ static int load_kernels(Engine* e, const char* dir) {
             if (!strcmp(e->k[i].name, "qk_rope_cache_tq")) e->k_qk_tq = &e->k[i];
             if (!strcmp(e->k[i].name, "attn_part_tq")) e->k_attn_tq = &e->k[i];
             if (!strcmp(e->k[i].name, "attn_combine_tq")) e->k_comb_tq = &e->k[i];
+            if (!strcmp(e->k[i].name, "qk_rope_cache_tq_rows")) e->k_qk_tqr = &e->k[i];
         }
         size_t fs;
         char* off = (char*)read_file("/data/garlic_tq.txt", &fs);
@@ -395,6 +398,11 @@ static int load_kernels(Engine* e, const char* dir) {
                                          e->state16 ? "delta_rows_h_split" : "delta_rows_split");
         e->k_deltar_norm = kernel_opt(e, "delta_rows_norm");
     }
+    // (the fused forms of verify.h, when kernels.bin has them: the norm, SiLU and gate of a batch straight to the
+    // int8 activations of the SWAR product that follows, without the float rows' round-trip)
+    e->k_rmsq8 = kernel_opt(e, "rmsnorm_q8_rows");
+    e->k_siluq8 = kernel_opt(e, "silu_q8_rows");
+    e->k_sigq8 = kernel_opt(e, "sig_q8_rows");
     {   // /data/garlic_pf.txt = 0: the prompt token by token again, without rebuilding (the 16K context stays)
         size_t fs;
         char* sw = (char*)read_file("/data/garlic_pf.txt", &fs);
@@ -1239,6 +1247,34 @@ static void mmr(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uin
     mm_with(e, t->fmt == 5 ? e->k_mm3r : e->k_mm4r, 16, idx, X, Y, n, accumulate);
 }
 
+// ---- the batched prompt's fusions ------------------------------------------------------------------------------
+// The norm, SiLU and output gate straight into the int8 activations of the product that follows: the verify.h
+// kernels for the 9B's SWAR products (the same values as the float rows + quant_x8), had_q8's modes for the 27B's
+// tl4 products (shaders/tern.h; mode 1 folds the norm's factor into the output scales). No float rows are written
+// then, so a site fuses only when the product is the rows' only reader (the 27B's DeltaNet input projection shares
+// them with the small alpha | beta rows: never fused).
+
+// How the projection idx may take the normalized rows: 1 = rmsnorm_q8_rows writes their int8 form, 2 = had_q8
+// mode 1 norms inside the product, 0 = not fused (rmsnorm_rows writes pf_xn for it).
+static int pf_norm_fuse(Engine* e, uint32_t idx) {
+    uint32_t fmt = e->t[idx].fmt;
+    if ((fmt == 6 || fmt == 8) && e->k_rmsq8 && !(e->hidden % 4096)) return 1;
+    if (fmt >= 16 && fmt <= 20 && e->t[idx].cols == e->hidden) return 2;
+    return 0;
+}
+
+// Y (+)= W_idx of the batch's normalized rows: nf as pf_norm_fuse (1: the int8 form is in x8 already; 2: the norm
+// of weights nw runs inside had_q8, reading the unnormalized pf_x), else the float rows in pf_xn.
+static void pfproj(Engine* e, uint32_t idx, uint64_t Y, uint32_t n, uint32_t acc, int nf, uint64_t nw) {
+    if (nf == 1) {
+        swar_groups(e, &e->t[idx], W(e, idx), n, Y, acc, 0);
+    } else if (nf == 2) {
+        t27_tl4r_f(e, idx, e->pf_x, Y, n, acc, e->t[idx].rows, 0, 1, nw, e->eps, e->hidden);
+    } else {
+        mmr(e, idx, e->pf_xn, Y, n, acc);
+    }
+}
+
 // n (<= PF_ROWS) tokens at positions pos0.., their embedding rows at `stage` (the CPU put them there, cpu_embed) or
 // dequantized from the table in GPU memory (the 4B: one embed dispatch per token, as step() does); with `sample`, the
 // token after the last one is drawn as in step().
@@ -1258,7 +1294,16 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
         int full = e->full_mask >> i & 1;
         uint32_t mlp = b + (full ? 6 : 8);
         uint64_t kc = e->kc[i], vc = e->vc[i];
-        dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, b), e->pf_xn, H, (double)e->eps), n, 256);
+        // the input norm, fused into the projection's quantization when the projection is the rows' only reader
+        // (the 27B's DeltaNet also feeds the small alpha | beta rows with pf_xn: its norm stays unfused)
+        uint32_t proj = full ? b + 4 : b + 2;
+        int nf = !full && e->gdn_n > 10 ? 0 : pf_norm_fuse(e, proj);
+        if (nf == 1)
+            dispatch(e, e->k_rmsq8,
+                     args(e, "pppufppp", e->pf_x, W(e, b), (uint64_t)0, H, (double)e->eps, e->x8, e->dx8, e->init8),
+                     n, 256);
+        else if (!nf)
+            dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, b), e->pf_xn, H, (double)e->eps), n, 256);
         if (!full) {   // Gated DeltaNet: input projection, conv + delta rule over the tokens in order, out projection
             uint32_t ld = e->t[b + 2].rows;
             if (e->gdn_n > 10) {   // (the 27B: q | k | v | z rotated and ternary, then b | a after them in each row)
@@ -1266,7 +1311,7 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
                 t27_mm(e, b + 2, e->pf_xn, e->pf_a, n, 0, ld);
                 t27_small(e, b + 10, e->pf_xn, H, e->pf_a + (uint64_t)e->t[b + 2].rows * 4, ld, n);
             } else {
-                mmr(e, b + 2, e->pf_xn, e->pf_a, n, 0);
+                pfproj(e, b + 2, e->pf_a, n, 0, nf, W(e, b));
             }
             dispatch(e, e->k_convr, args(e, "pppuuu", e->pf_a, W(e, b + 3), kc, (uint32_t)e->conv_n, ld, n),
                      (uint32_t)(e->conv_n + 255) / 256, 256);
@@ -1284,12 +1329,21 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
         } else {       // full attention: q | k | v | gate for all, then norms + RoPE + cache and attention per token
             uint32_t ld = e->t[b + 4].rows, nq = e->n_heads * e->head_dim, G = e->n_heads + 2 * e->n_kv, n_att = n;
             double sc = 1.0 / sqrt((double)e->head_dim);
-            mmr(e, b + 4, e->pf_xn, e->pf_a, n, 0);
+            pfproj(e, b + 4, e->pf_a, n, 0, nf, W(e, b));
             // (a smaller cache: all the rows at once by attn_long_qk)
             int wl = e->rope_free;   // (the 27B: the windowed kernels' writer and rings, engine_t27.inc)
             if (wl) t27_attn(e, i, e->pf_a, ld, W(e, b + 2), W(e, b + 3), kc, vc, pos0, n, ld, e->pf_h, nq);
             int qk_done = wl || (e->tq && attn_long_qk(e, e->pf_a, ld, W(e, b + 2), W(e, b + 3), kc, vc, e->tq_split,
                                                        pos0, n));
+            if (!qk_done && e->tq && e->k_qk_tqr) {
+                // all the rows' norms + RoPE + cache in one dispatch (verify.h: row r at pos0 + r, each row's cache
+                // block of its own position, so a batch crossing an 8192 boundary needs no splitting)
+                dispatch(e, e->k_qk_tqr,
+                         args(e, "puppppppuuufp", e->pf_a, ld, W(e, b + 2), W(e, b + 3), e->rope, kc, vc, e->tq_tab,
+                              pos0, e->n_heads, e->n_kv, (double)e->eps, e->tq_split),
+                         G * n, 64);
+                qk_done = 1;
+            }
             for (uint32_t r = 0; !qk_done && r < n; r++) {
                 uint64_t q = e->pf_a + (uint64_t)r * ld * 4;
                 if (e->tq)
@@ -1326,13 +1380,39 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
                 }
             }
             uint64_t gate = e->pf_a + (uint64_t)(e->n_heads + 2 * e->n_kv) * e->head_dim * 4;
-            dispatch(e, e->k_sigr, args(e, "ppuuu", e->pf_h, gate, nq, ld, n), (n * nq + 255) / 256, 256);
-            mmr(e, b + 5, e->pf_h, e->pf_x, n, 1);
+            if (e->k_sigq8 && !(nq % 4096) && (e->t[b + 5].fmt == 6 || e->t[b + 5].fmt == 8)) {
+                // the output gate straight to the int8 form of the projection (verify.h; pf_h is not written)
+                dispatch(e, e->k_sigq8, args(e, "ppuuppp", e->pf_h, gate, nq, ld, e->x8, e->dx8, e->init8),
+                         n * nq / 1024, 256);
+                swar_groups(e, &e->t[b + 5], W(e, b + 5), n, e->pf_x, 1, 0);
+            } else {
+                dispatch(e, e->k_sigr, args(e, "ppuuu", e->pf_h, gate, nq, ld, n), (n * nq + 255) / 256, 256);
+                mmr(e, b + 5, e->pf_h, e->pf_x, n, 1);
+            }
         }
-        dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, b + 1), e->pf_xn, H, (double)e->eps), n, 256);
-        mmr(e, mlp, e->pf_xn, e->pf_a, n, 0);
-        dispatch(e, e->k_silur, args(e, "ppuu", e->pf_a, e->pf_h, e->inter, n), (n * e->inter + 255) / 256, 256);
-        mmr(e, mlp + 1, e->pf_h, e->pf_x, n, 1);
+        int nf2 = pf_norm_fuse(e, mlp);
+        if (nf2 == 1)
+            dispatch(e, e->k_rmsq8,
+                     args(e, "pppufppp", e->pf_x, W(e, b + 1), (uint64_t)0, H, (double)e->eps, e->x8, e->dx8,
+                          e->init8),
+                     n, 256);
+        else if (!nf2)
+            dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, b + 1), e->pf_xn, H, (double)e->eps), n, 256);
+        pfproj(e, mlp, e->pf_a, n, 0, nf2, W(e, b + 1));
+        uint32_t dfmt = e->t[mlp + 1].fmt;
+        if ((dfmt == 6 || dfmt == 8) && e->k_siluq8 && !(e->inter % 4096)) {
+            // SiLU(gate) * up straight to the int8 form of the down projection (verify.h; pf_h is not written)
+            dispatch(e, e->k_siluq8, args(e, "puppp", e->pf_a, e->inter, e->x8, e->dx8, e->init8), n * e->inter / 1024,
+                     256);
+            swar_groups(e, &e->t[mlp + 1], W(e, mlp + 1), n, e->pf_x, 1, 0);
+        } else if (dfmt >= 16 && dfmt <= 20) {
+            // (the 27B: the same fusion inside had_q8's mode 2, x the gate | up rows of t[mlp].rows floats)
+            t27_tl4r_f(e, mlp + 1, e->pf_a, e->pf_x, n, 1, e->t[mlp + 1].rows, 0, 2, (uint64_t)0, 0.0,
+                       e->t[mlp].rows);
+        } else {
+            dispatch(e, e->k_silur, args(e, "ppuu", e->pf_a, e->pf_h, e->inter, n), (n * e->inter + 255) / 256, 256);
+            mmr(e, mlp + 1, e->pf_h, e->pf_x, n, 1);
+        }
     }
     if (sample) {   // as step(): the last token's final norm, the logits and the pick
         uint64_t xl = e->pf_x + (uint64_t)(n - 1) * H * 4;
