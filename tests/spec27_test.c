@@ -74,7 +74,8 @@ static uint64_t test_args(const char* spec, ...) {
 }
 #define args(e, spec, ...) ((void)(e), test_args(spec, __VA_ARGS__))
 static uint64_t W(Engine* e, uint32_t idx) { return e->t[idx].gpu; }
-static uint64_t sceKernelReadTsc(void) { return 0; }
+static uint64_t ticks, submit_ms;
+static uint64_t sceKernelReadTsc(void) { return ticks; }
 static const char* chk_file;   // what /data/garlic_mtpcheck.txt holds (NULL: no such file)
 static uint8_t* read_file(const char* path, size_t* size) {
     if (!chk_file || !strstr(path, "garlic_mtpcheck")) return NULL;
@@ -178,7 +179,10 @@ static int submit_go(Engine* e) {
     return 0;
 }
 static void gpu_runs(Engine* e);
+static int submit_error;
 static int submit_wait(Engine* e) {
+    ticks += submit_ms;
+    if (submit_error) return -1;
     gpu_runs(e);
     submissions++;
     return 0;
@@ -295,7 +299,8 @@ static void setup(void) {
     e.t27 = 1, e.whole = 1, e.state8 = 1, e.pf = 1, e.cpu_embed = 1, e.gdn_n = 11, e.rope_free = 1;
     e.hidden = 256, e.inter = 512, e.n_heads = 12, e.n_kv = 2, e.head_dim = 256, e.n_kh = 2, e.n_vh = 6, e.dk = 128;
     e.dv = 128, e.conv_n = 2 * 2 * 128 + 6 * 128, e.pf_rows = setup_rows, e.kv_kbits = 3, e.kv_vbits = 3, e.eps = 1e-6f;
-    e.max_seq = 8192, e.ctx_limit = 8192, e.tsc_freq = 1;
+    e.max_seq = 8192, e.ctx_limit = 8192, e.tsc_freq = 1000;
+    e.neo = setup_rows == 64;
     e.im_end = 1000 + STOP_ROW, e.im_start = 999999, e.eos = 999998, e.eos2 = 999997;
     e.t = tt, e.n_tensors = 40, e.ext_recs = 0, e.mtp_recs = M27_N;
     e.n_layers = 4, e.full_mask = 8, e.layer_base = lbase;   // 3 Gated DeltaNet layers and a full-attention one
@@ -414,6 +419,45 @@ static void test_verify_fusion(void) {
         CHECK(mm_xn == (fuse ? 3 : 8) && mm_mlp_h == (fuse ? 0 : 4));
     }
     e.tf32 = NULL;
+}
+
+static void test_neo_timing(void) {
+    CHECK(s27_one(&g27) == S27_ONE && s27_two(&g27) == S27_TWO);
+    setup_rows = 64;
+    setup();
+    CHECK(g27.neo && g27.t_pass[0] == 60.0f && g27.t_pass[1] == 70.0f && g27.t_pass[2] == 82.0f);
+    Spec27 p = g27;
+    p.a1 = 0.71f, p.a2 = 0.53f;
+    CHECK(s27_check(&p, 2) == 2 && s27_check(&p, 1) == 1 && s27_check(&p, 0) == 0 && s27_want(&p) == 2);
+    s27_ema(&p.t_pass[2], 0.200, 5.0f, 500.0f);
+    CHECK(p.t_pass[2] == 111.5f && s27_check(&p, 2) == 1 && s27_want(&p) == 1);
+    p = g27;
+    p.a1 = 0.19f;
+    CHECK(!s27_rest(&p));
+    p.a1 = 0.18f;
+    CHECK(s27_rest(&p));
+    p.a1 = 0.26f;
+    CHECK(s27_rest(&p));
+    p.a1 = 0.27f;
+    CHECK(!s27_rest(&p));
+    s27_ema(&p.t_pass[0], 0.0, 5.0f, 500.0f);
+    CHECK(p.t_pass[0] == 60.0f);
+    s27_ema(&p.t_pass[0], 10.0, 5.0f, 500.0f);
+    CHECK(p.t_pass[0] == 170.0f && s27_one(&p) == 0.01f);
+    g27.a1 = 0.71f, g27.a2 = 0.53f;
+    pattern = 0xFFFFFFFFu;
+    int passes, kept;
+    submit_ms = 8;
+    CHECK(reply(40, 1, 100000, 0.7f, &passes, &kept) && passes == 1 && kept == 2 && g27.pass[2] == 1);
+    CHECK(g27.t_pass[0] == 60.0f && g27.t_pass[1] == 70.0f && g27.t_pass[2] == 63.5f);
+    CHECK(g27.t_draft > 6.64f && g27.t_draft < 6.66f && g27.t_chain == 5.46875f);
+    p = g27;
+    uint32_t out[2], next;
+    int n;
+    submit_error = 1;
+    CHECK(engine_spec_step(&e, 1000 + truth(43), 43, 0.7f, SEED0 + 43, 1, out, &n, &next) == -1);
+    CHECK(g27.t_pass[0] == p.t_pass[0] && g27.t_draft == p.t_draft && g27.t_chain == p.t_chain);
+    submit_error = 0, submit_ms = 0;
 }
 
 int main(void) {
@@ -611,6 +655,7 @@ int main(void) {
     }
     CHECK(seed_errors == 0 && commit_errors == 0 && head_errors == 0);
     test_verify_fusion();
+    test_neo_timing();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }
