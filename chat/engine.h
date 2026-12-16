@@ -293,6 +293,7 @@ typedef struct {
     // the prompt's batches in fmt 20 (27b-lotes): 6 tokens a dispatch with 16 waves ([0], split 1-2) and 4 with one
     // block a chunk ([1], split 3-6); NULL (an older kernels.bin, or /data/garlic_lotes.txt = 0: tl4m_off): 3 at a time
     const GpuKernel* k_tl4m[2];
+    const GpuKernel* k_tl4m8[2];  // Neo: 8 tokens with one or two rows per lane
     int tl4m_off;
     uint32_t tl4_waves, tl4_rpl, sign_bits_off[4];
     uint64_t q8, qdx, qxs, tl4_pat, had_bits, yp27;

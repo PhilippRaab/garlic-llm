@@ -39,6 +39,9 @@ TERN_MVP(tmv_t13_n1_w4_r1_pg_s4, 81, 1, 4, 1, 0, 4, 1)
 // token as the _x kernels of 2 and 3
 TERN_MVN(tmv_t13_n6_w16_r1_c2_s4, 81, 6, 16, 1, 2, 4)
 TERN_MVN(tmv_t13_n4_w8_r1_c1_s4, 81, 4, 8, 1, 1, 4)
+// Neo: 42,048 bytes of LDS with one block a chunk (one group per CU). Two rows per lane for wide products.
+TERN_MVN(tmv_t13_n8_w8_r1_c1_s4, 81, 8, 8, 1, 1, 4)
+TERN_MVN(tmv_t13_n8_w8_r2_c1_s4, 81, 8, 8, 2, 1, 4)
 #endif
 #ifdef TERN_MVF   // float activations (had_f32): to compare with int8 at long context (/data/garlic_act.txt)
 TERN_MVF(tmv_t13_n1_w8_r1_f, 13, 81, 1, 8, 1, 16)
