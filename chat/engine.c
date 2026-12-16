@@ -86,6 +86,7 @@ static void rows_load(Engine* e, ProgressFn progress, void* user);
 // Ternary Bonsai 2.5 27B (engine_t27.inc, at the end)
 static const GpuKernel* kernel_opt(Engine* e, const char* name);
 static int swar8_kernels(Engine* e, int on);
+static int swar16_kernels(Engine* e, int on);
 static int t27_kernels(Engine* e);
 static uint64_t t27_yp27_bytes(const Engine* e);
 static int t27_setup(Engine* e);
@@ -333,14 +334,16 @@ static int load_kernels(Engine* e, const char* dir) {
                 e->k_swar3[n][v] = kernel(e, nm);   // (q3s: only needed if the model has such matrices)
             }
         e->error[0] = 0;
-        // 8 tokens a read of the weights (shaders/swar8.h) when kernels.bin has them; /data/garlic_lotes.txt = 0: the
+        // 8 or 16 tokens a read of the weights when kernels.bin has them; /data/garlic_lotes.txt = 0: the
         // prompt's products 4 tokens a read, as before
         size_t fs;
         char* sw = (char*)read_file("/data/garlic_lotes.txt", &fs);
         int off = sw && fs && sw[0] == '0', n8 = swar8_kernels(e, !off);
+        int n16 = swar16_kernels(e, !off);
         free(sw);
-        say("SWAR products: %s", off ? "4 tokens a read (/data/garlic_lotes.txt)" : n8 ? "8 tokens a read, the rest 4"
-                                                                                      : "4 tokens a read (kernels.bin)");
+        say("SWAR products: %s", off ? "4 tokens a read (/data/garlic_lotes.txt)"
+                                   : n16 && n8 ? "up to 16 tokens a read"
+                                   : n8 ? "8 tokens a read, the rest 4" : "4 tokens a read (kernels.bin)");
     }
     if (e->cpu_embed) {
         e->k_mv3 = kernel(e, "matvec_q3i");
@@ -1981,6 +1984,64 @@ static void mm_tune(Engine* e) {
     }
 }
 
+// Compare the full shape's 16-token kernels to two 8-token dispatches, using the same quantized input and timing
+// the same number of repetitions. If runtime would use four 4-token groups, the candidate must beat those too.
+static uint8_t swar_tune16(Engine* e, const Tensor* t, uint64_t w, int v8, int v4) {
+    const GpuKernel* const* k = t->fmt == 8 ? e->k_swar316 : e->k_swar16;
+    uint32_t nb = t->cols / 32;
+    begin(e);
+    dispatch(e, e->k_qx8, args(e, "ppppup", e->pf_h, e->x8, e->dx8, e->init8, 16 * nb, (uint64_t)0),
+             (16 * nb + 255) / 256, 256);
+    if (submit(e)) return 255;
+
+    float ref[2048], mx = 0.0f;
+    const volatile float* Y = (const volatile float*)(uintptr_t)e->pf_a;
+    uint64_t ny = 16ull * t->rows, stride = ny / 2048 + 1;
+    double best = 0.0;
+    uint8_t pick = 255;
+    for (int v = -2; v < SWAR16_NV; v++) {
+        if ((v == -1 && v4 < 0) || (v >= 0 && !k[v])) continue;
+        begin(e);
+        for (int rep = 0; rep < 3; rep++) {
+            if (v == -2) {
+                swar_chunk(e, t, w, v8, 8, 0, e->pf_a, 0, 0);
+                swar_chunk(e, t, w, v8, 8, 8, e->pf_a, 0, 0);
+            } else if (v == -1) {
+                for (uint32_t t0 = 0; t0 < 16; t0 += 4) swar_chunk(e, t, w, v4, 4, t0, e->pf_a, 0, 0);
+            } else {
+                swar_chunk(e, t, w, v, 16, 0, e->pf_a, 0, 0);
+            }
+        }
+        if (submit(e)) return 255;
+        double dt = e->last_gpu_seconds / 3;
+        if (v == -1) {
+            if (dt < best) best = dt;
+            continue;
+        }
+        float md = 0.0f;
+        uint32_t c = 0;
+        for (uint64_t y = 0; y < ny; y += stride, c++) {
+            float a = Y[y];
+            if (v == -2) {
+                if (!isfinite(a)) return 255;
+                ref[c] = a;
+                mx = fmaxf(mx, fabsf(a));
+            } else {
+                if (!isfinite(a)) {
+                    md = INFINITY;
+                    break;
+                }
+                md = fmaxf(md, fabsf(a - ref[c]));
+            }
+        }
+        if (v == -2) best = dt;
+        else if (dt < best && md <= 1e-4f * (mx > 0.0f ? mx : 1.0f)) best = dt, pick = (uint8_t)v;
+        say("swar tune %s %ux%u n=16 %s %.3f ms%s", t->fmt == 8 ? "q3s" : "q4s", t->rows, t->cols,
+            v == -2 ? "8+8" : swar16_names[v], dt * 1e3, md <= 1e-4f * (mx > 0.0f ? mx : 1.0f) ? "" : " WRONG");
+    }
+    return pick;
+}
+
 // For each q4s matrix shape (and the extra shapes spec_load adds) and 1..4 tokens, time the SWAR variants
 // (4 / 8 / 16 waves per tile, split-K in 2 or 4 parts; 3 runs each, the input a fixed pattern) and keep the fastest
 // whose result matches the first one (sampled, relative difference under 1e-4). Then 8 tokens (swar8.h's variants,
@@ -1998,11 +2059,15 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
     if (t.fmt == 8 && !e->k_swar3[0][0]) return;
     int ent = e->swar_n++;
     e->swar_tab[ent].rows = t.rows, e->swar_tab[ent].cols = t.cols, e->swar_tab[ent].fmt = t.fmt;
-    e->swar_tab[ent].v8 = 255;
+    e->swar_tab[ent].v8 = e->swar_tab[ent].v16 = 255;
     Tensor t8 = t;   // (8 tokens: 8 rows of output)
     while ((uint64_t)4 * t.rows > pf_a_floats) t.rows = (t.rows / 2) & ~127u;   // (timed on the first rows)
     while ((uint64_t)8 * t8.rows > pf_a_floats) t8.rows = (t8.rows / 2) & ~127u;
-    uint32_t xr = (uint64_t)8 * t.cols <= pf_h_floats ? 8 : 4;   // (rows of input the test buffer holds)
+    const GpuKernel* const* k16 = t.fmt == 8 ? e->k_swar316 : e->k_swar16;
+    int any16 = 0;
+    for (int v = 0; v < SWAR16_NV; v++) any16 |= k16[v] != NULL;
+    int try16 = any16 && e->pf_rows >= 16 && 16ull * t.cols <= pf_h_floats && 16ull * shape->rows <= pf_a_floats;
+    uint32_t xr = try16 ? 16 : (uint64_t)8 * t.cols <= pf_h_floats ? 8 : 4;
     float* X = (float*)(uintptr_t)e->pf_h;
     for (uint32_t k = 0; k < xr * t.cols; k++) X[k] = (float)(((k * 2654435761u) >> 16) & 1023) / 512.0f - 1.0f;
     __asm__ volatile("sfence" ::: "memory");
@@ -2047,7 +2112,8 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
     const GpuKernel* const* k8 = t.fmt == 8 ? e->k_swar38 : e->k_swar8;
     int any8 = 0;
     for (int v = 0; v < SWAR8_NV; v++) any8 |= k8[v] != NULL;
-    if (any8 && xr == 8) {
+    int v8 = 255;
+    if (any8 && xr >= 8) {
         static float ref[2048];
         volatile float* Y = (volatile float*)(uintptr_t)e->pf_a;
         uint64_t ny = (uint64_t)8 * t8.rows, stride = ny / 2048 + 1;
@@ -2084,11 +2150,16 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
             o += snprintf(line + o, sizeof(line) - o, " %s %.3f%s", swar8_names[v], dt * 1e3, ok ? "" : " WRONG");
             if (ok && dt < best) best = dt, e->swar_tab[ent].v8 = (uint8_t)v;
         }
-        if (e->swar_tab[ent].v8 < SWAR8_NV && !(best < beat)) e->swar_tab[ent].v8 = 255;
+        v8 = e->swar_tab[ent].v8;
+        if (v8 < SWAR8_NV && !(best < beat)) e->swar_tab[ent].v8 = 255;
         o += snprintf(line + o, sizeof(line) - o, " (4+4 %.3f) -> %s;", beat * 1e3,
                       e->swar_tab[ent].v8 < SWAR8_NV ? swar8_names[e->swar_tab[ent].v8] : "4 at a time");
     }
     say("%s", line);
+    if (try16 && v8 < SWAR8_NV) {
+        int v4 = e->swar_tab[ent].v8 == 255 ? e->swar_tab[ent].v[3] : -1;
+        e->swar_tab[ent].v16 = swar_tune16(e, shape, w, v8, v4);
+    }
 }
 
 static void swar_tune(Engine* e) {
