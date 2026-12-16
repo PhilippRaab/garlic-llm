@@ -9,8 +9,16 @@
 // The choices are kept in SETTINGS_FILE ("name value" lines), one's own instructions in PROMPT_FILE. Included by
 // main.c.
 
+#if defined(GARLIC_ORNITH_DUAL)
+#define SETTINGS_FILE "/data/garlic_ornith_dual_settings.txt"
+#define PROMPT_FILE "/data/garlic_ornith_dual_prompt.txt"
+#elif defined(GARLIC_ORNITH)
+#define SETTINGS_FILE "/data/garlic_ornith_settings.txt"
+#define PROMPT_FILE "/data/garlic_ornith_prompt.txt"
+#else
 #define SETTINGS_FILE "/data/garlic_settings.txt"
 #define PROMPT_FILE "/data/garlic_prompt.txt"
+#endif
 #define GARLIC_VERSION "1.22"
 
 static int set_lang = -1;          // the interface's language (LANG_*), -1: the console's
