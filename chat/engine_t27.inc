@@ -381,16 +381,29 @@ static void t27_tl4r(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n
         }
         uint32_t per_k = 64 * waves * rpl, groups_k = (ntiles * 64 + per_k - 1) / per_k;
         uint32_t split = neo && nt > 1 ? t27_split(groups_k, 1) : base_split;
-        dispatch(e, k,
-                 args(e, "ppppppuuuuuup", w, w + t->scales, e->tl4_pat,
-                      f32 ? e->xr + (uint64_t)t0 * K * 4 : e->q8 + (uint64_t)t0 * K,
-                      f32 ? (uint64_t)0 : e->qdx + (uint64_t)t0 * (K / 128) * 4, split > 1 ? e->yp27 : y, K, R,
-                      all_tiles, split, ldy, acc, srow),
-                 groups_k * split, 64 * waves);
-        if (split > 1)
+        // Split chunks write their parts to the one scratch yp27 and tern_sum reads them, so they keep their
+        // barriers (and the next chunk's parts may not overwrite yp27 before tern_sum ran). A split of 1 writes
+        // only the chunk's own rows of Y, disjoint from every other chunk's: no barrier between the chunks, one
+        // after the loop.
+        if (split > 1) {
+            dispatch(e, k,
+                     args(e, "ppppppuuuuuup", w, w + t->scales, e->tl4_pat,
+                          f32 ? e->xr + (uint64_t)t0 * K * 4 : e->q8 + (uint64_t)t0 * K,
+                          f32 ? (uint64_t)0 : e->qdx + (uint64_t)t0 * (K / 128) * 4, e->yp27, K, R,
+                          all_tiles, split, ldy, acc, srow),
+                     groups_k * split, 64 * waves);
             dispatch(e, e->k_tsum, args(e, "ppuuuuu", e->yp27, y, R, nt, split, ldy, acc),
                      (nt * R + 255) / 256, 256);
+        } else {
+            dispatch_nobarrier(e, k,
+                               args(e, "ppppppuuuuuup", w, w + t->scales, e->tl4_pat,
+                                    f32 ? e->xr + (uint64_t)t0 * K * 4 : e->q8 + (uint64_t)t0 * K,
+                                    f32 ? (uint64_t)0 : e->qdx + (uint64_t)t0 * (K / 128) * 4, y, K, R,
+                                    all_tiles, split, ldy, acc, srow),
+                               groups_k * split, 64 * waves);
+        }
     }
+    dispatch_barrier(e);   // one for all the chunks: whatever reads Y next needs every one of them done
 }
 
 static void t27_tl4(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc, uint32_t ldy) {

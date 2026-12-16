@@ -1004,7 +1004,17 @@ static const char* prof_cur = "";
 #define PROF_TAG(s) ((void)0)
 #endif
 
-static void dispatch(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t groups, uint32_t threads) {
+// EVENT_WRITE CS_PARTIAL_FLUSH (wait for what is running to finish), then ACQUIRE_MEM dropping stale L1 / scalar
+// cache lines: the barrier every dispatch is followed by unless its caller knows the next dispatches do not depend
+// on it (dispatch_nobarrier: independent token chunks of one matrix, writing disjoint output rows).
+static void dispatch_barrier(Engine* e) {
+    pkt3(e, 0x46, 1, 0);   // EVENT_WRITE CS_PARTIAL_FLUSH: wait for the dispatch to finish...
+    put(e, EV_CS_PARTIAL_FLUSH);
+    acquire(e, COHER_TCL1_KCACHE);   // ...and drop stale L1 / scalar cache lines before the next one
+}
+
+static void dispatch_ex(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t groups, uint32_t threads,
+                        int barrier) {
     uint32_t pgm[2] = {(uint32_t)(k->addr >> 8), (uint32_t)((k->addr >> 40) & 0xFF)};
     uint32_t rsrc[2] = {k->rsrc1, k->rsrc2};
     uint32_t nthr[3] = {threads, 1, 1};
@@ -1018,9 +1028,10 @@ static void dispatch(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t gro
     put(e, 1);
     put(e, 1);
     put(e, 1);
-    pkt3(e, 0x46, 1, 0);   // EVENT_WRITE CS_PARTIAL_FLUSH: wait for the dispatch to finish...
-    put(e, EV_CS_PARTIAL_FLUSH);
-    acquire(e, COHER_TCL1_KCACHE);   // ...and drop stale L1 / scalar cache lines before the next one
+#ifdef GARLIC_SPEC
+    if (prof_at) barrier = 1;   // (the timestamps measure one dispatch each)
+#endif
+    if (barrier) dispatch_barrier(e);
 #ifdef GARLIC_SPEC
     if (prof_at && prof_n < prof_cap) {
         eop(e, EV_BOTTOM_OF_PIPE_TS, (uint64_t)(uintptr_t)(prof_at + prof_n), 3, 0);
@@ -1028,6 +1039,16 @@ static void dispatch(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t gro
         prof_n++;
     }
 #endif
+}
+
+static void dispatch(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t groups, uint32_t threads) {
+    dispatch_ex(e, k, kargs, groups, threads, 1);
+}
+
+// A dispatch no barrier follows: the caller emits dispatch_barrier itself once the independent work is out. Only
+// for dispatches whose output nothing in flight or next reads or writes (disjoint rows of one matrix's output).
+static void dispatch_nobarrier(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t groups, uint32_t threads) {
+    dispatch_ex(e, k, kargs, groups, threads, 0);
 }
 
 static uint64_t W(Engine* e, uint32_t idx) { return e->t[idx].gpu; }   // (engine_view.inc engine_place)
