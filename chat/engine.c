@@ -1682,27 +1682,33 @@ void engine_pin_drop(Engine* e) { e->pin_n = 0; }
 // state (with the MTP head's carry when the head is there), then the windowed layers' rings (engine_t27.inc).
 uint64_t engine_park_bytes(const Engine* e) { return t27_park_bytes(e, engine_state_size(e)); }
 
-int engine_park_room(const Engine* e, int n, uint32_t* reach) {
+static uint64_t park_at(const Engine* e, int n, uint32_t* reach) {
     uint32_t f = 0;
-    uint64_t at = e->qwen35 && e->k_copy ? t27_park_place(e, t27_park_bytes(e, engine_state_size(e)), &f) : 0;
+    uint64_t at = e->qwen35 && e->k_copy && !e->a27_state && !e->a27_head
+                  ? t27_park_place(e, engine_park_bytes(e), &f) : 0;
     if (reach) *reach = f;
-    return at && n > 0 && (uint32_t)n <= f;   // (positions 0 .. n - 1 are written, none in the park's place)
+    return n > 0 && (uint32_t)n <= f ? at : 0;   // (positions 0 .. n - 1 are written, none in the park's place)
+}
+
+int engine_park_room(const Engine* e, int n, uint32_t* reach) { return park_at(e, n, reach) != 0; }
+
+uint64_t engine_park_buf(Engine* e, int n) {
+    e->park_n = 0;
+    e->park_buf = park_at(e, n, &e->park_floor);
+    if (e->park_buf) e->snap_n = 0;   // (the system prompt's copy is in the same place, the cache's last block)
+    return e->park_buf;
 }
 
 int engine_park_save(Engine* e, int n) {
-    e->park_n = 0;
-    uint32_t reach;
-    if (!engine_park_room(e, n, &reach)) return -1;
+    if (!engine_park_buf(e, n)) return -1;
     uint64_t state = engine_state_size(e);
 #ifdef GARLIC_SPEC
     int carry = spec_carry() != 0;
 #else
     int carry = 0;
 #endif
-    e->park_buf = t27_park_place(e, t27_park_bytes(e, state), &reach);
-    e->snap_n = 0;   // (the system prompt's copy is in the same place, the cache's last block)
     if (t27_state_copy(e, e->park_buf, 1, carry, state)) return -1;
-    e->park_n = n, e->park_floor = reach, e->park_carry = carry;
+    e->park_n = n, e->park_carry = carry;
     return 0;
 }
 
@@ -1722,6 +1728,20 @@ int engine_park_load(Engine* e) {
         return -1;
     }
     return 0;
+}
+
+int engine_park_restore(Engine* e, int n) {
+    uint32_t reach;
+    uint64_t at = park_at(e, n, &reach);
+    if (!at || at != e->park_buf) return -1;
+    e->park_n = n, e->park_floor = reach;
+#ifdef GARLIC_SPEC
+    e->park_carry = spec_carry() != 0;
+#else
+    e->park_carry = 0;
+#endif
+    __asm__ volatile("sfence" ::: "memory");
+    return engine_park_load(e);
 }
 
 // The 27B's dictation on demand (engine_asr27.inc): the model's entry points wait while what was lent is read back,

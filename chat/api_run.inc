@@ -29,10 +29,10 @@
 // their cache by position, so they need no copy. Anything else that runs the model or uses that memory (the chat,
 // dictation, voice, Python) sets api_snap_n to 0.
 //
-// The 27B has no dictation memory: its copy is the engine's parked state (engine_park_save), at the top of the context
+// The 27B's copy is the engine's parked state (engine_park_save), at the top of the context
 // cache, and it holds the windowed layers' rings too (the reply after the copy's place overwrites them). It lasts
 // while nothing writes before it or past its floor (16384 positions with the 32K cache: the copy is larger than the
-// cache's last block); the engine drops it then, and the next request reads its prompt whole. Every piece of a
+// cache's last block); the engine drops the in-memory copy then. Every piece of a
 // prompt is read with the same seed, so a reply with a seed does not depend on where the reading began.
 //
 // The 9B with a second block and the 27B in Neo mode can keep a second state (engine_pin_save, in its own buffer):
@@ -42,7 +42,7 @@
 // end of the instructions on. That state lasts until something writes a position before it (the engine drops it,
 // engine_kv_touch), so the chat, dictation or the voice do not spoil it unless they run the model from the start.
 //
-// The 9B also keeps the first copy on the disk (conv_disk.h): after a request is answered, the state of its copy and
+// The first copy is also kept on the disk (conv_disk.h): after a request is answered, the state of its copy and
 // the attention cache of the positions before it go to a file (a turn more of the same conversation only adds its new
 // positions and a new state). A later prompt that begins with a conversation kept there -- after the app started
 // again, or after another conversation took the model in between -- has both read back (seconds) instead of being
@@ -65,7 +65,6 @@ static int api_sys_end;                  // where the prompt's first system mess
 #define API_PIN_MIN 256                  // the shortest instructions worth a state of their own
 static uint32_t api_pin_ids[API_IDS];    // the ids the second state stands for
 static int api_pin_n;                    // how many (0: none); the engine's pin_n says whether it still stands
-#ifndef GARLIC_27B
 // The conversation on the disk. main.c sets the four numbers from /data/garlic_conv.txt before the first request.
 #ifndef API_CONV_PREFIX
 #define API_CONV_PREFIX "/data/garlic_conv"   // its files: garlic_conv0.pt, garlic_conv0.kv, ... garlic_conv.use
@@ -78,7 +77,6 @@ static Conv api_conv;
 static int api_conv_state;               // 0: not opened yet, 1: open, -1: off (this cache is not one that is kept)
 static int api_conv_n;                   // api_snap_n when the copy last went to the disk or came from it (0: neither)
 static const char* app_version(void);    // (main.c: the version Settings shows)
-#endif
 
 // Qwen's tool tokens, by their place after <|im_start|> in its vocabulary
 #define TOOL_CALL (IM_START + 13)        // <tool_call>
@@ -407,9 +405,7 @@ static void api_snap_save(int head) {
     }
     memcpy(api_snap_ids, api_ids, (size_t)head * sizeof(uint32_t));
     api_snap_n = head;
-#ifndef GARLIC_27B
     api_conv_n = 0;   // (a new copy: not on the disk yet)
-#endif
 }
 
 // Whether the state after at positions, the end of the instructions, can have the second place
@@ -441,7 +437,6 @@ static void api_pin_save(int at) {
     say("api: the state after the instructions (%d tokens) kept apart for other conversations", at);
 }
 
-#ifndef GARLIC_27B
 // ---- the conversation on the disk -----------------------------------------------------------------------------------
 // Whether conversations are kept on the disk; the first call opens the store (files of another model, cache or
 // version of the app are removed then)
@@ -451,7 +446,7 @@ static int api_conv_open(void) {
         api_conv_state = -1;
         return 0;
     }
-    if (!api_can_snap(0)) return 0;   // (no place for the state now: asked again at the next request)
+    if (!api_can_snap(1)) return 0;   // (no place for the state now: asked again at the next request)
     ConvSig sig;
     engine_conv_sig(&eng, app_version(), &sig);
     if (!sig.per_pos) {   // (the weights file could not be read to tell these weights from others)
@@ -473,7 +468,13 @@ static int api_conv_open(void) {
 
 // The state size the files were opened with is the engine's now (the MTP head's carry is part of it: while the head
 // is away nothing is kept or read)
-static int api_conv_fits(void) { return api_can_snap(0) && engine_state_size(&eng) == api_conv.sig.state_bytes; }
+static int api_conv_fits(void) {
+#ifdef GARLIC_27B
+    return api_can_snap(1) && engine_park_bytes(&eng) == api_conv.sig.state_bytes;
+#else
+    return api_can_snap(0) && engine_state_size(&eng) == api_conv.sig.state_bytes;
+#endif
+}
 
 // A conversation kept on the disk that the prompt (n ids) begins with, ending past `beyond` and not past head: its
 // cache and state read back, and the first copy made of it. Returns its positions, or 0 (nothing read, or a file that
@@ -481,12 +482,28 @@ static int api_conv_fits(void) { return api_can_snap(0) && engine_state_size(&en
 static int api_conv_use(int n, int head, int beyond) {
     uint32_t at;
     if (!api_conv_open() || !api_conv_fits()) return 0;
-    int slot = conv_find(&api_conv, api_ids, (uint32_t)n, (uint32_t)head, &at);
+    uint32_t max = (uint32_t)head;
+#ifdef GARLIC_27B
+    uint32_t reach;
+    if (!engine_park_room(&eng, 1, &reach)) return 0;
+    if (max > reach) max = reach;
+#endif
+    int slot = conv_find(&api_conv, api_ids, (uint32_t)n, max, &at);
     if (slot < 0 || (int)at <= beyond || (int)at < api_conv_min) return 0;
+#ifdef GARLIC_27B
+    uint64_t buf = engine_park_buf(&eng, (int)at);
+    if (!buf) return 0;
+#else
+    uint64_t buf = eng.asr.ws_begin;
+#endif
     double t0 = now();
-    int bad = conv_load(&api_conv, slot, (void*)(uintptr_t)eng.asr.ws_begin, engine_conv_runs, &eng);
+    int bad = conv_load(&api_conv, slot, (void*)(uintptr_t)buf, engine_conv_runs, &eng);
     engine_conv_loaded(&eng, (int)at);   // (also when it stopped half way: those positions were written)
-    if (!bad) bad = engine_state_copy(&eng, eng.asr.ws_begin, 0);
+#ifdef GARLIC_27B
+    if (!bad) bad = engine_park_restore(&eng, (int)at);
+#else
+    if (!bad) bad = engine_state_copy(&eng, buf, 0);
+#endif
     if (bad) {
         say("api: %s", api_conv.note[0] ? api_conv.note : "the conversation kept on the disk could not be put back");
         return 0;
@@ -501,8 +518,14 @@ static int api_conv_use(int n, int head, int beyond) {
 // the cache of its positions. Nothing has run the model since the reply, so both are still the request's.
 static void api_conv_keep(void) {
     if (api_snap_n < api_conv_min || api_snap_n == api_conv_n || !api_conv_open() || !api_conv_fits()) return;
+#ifdef GARLIC_27B
+    if (eng.park_n != api_snap_n || !eng.park_buf) return;
+    uint64_t buf = eng.park_buf;
+#else
+    uint64_t buf = eng.asr.ws_begin;
+#endif
     double t0 = now();
-    int r = conv_save(&api_conv, api_snap_ids, (uint32_t)api_snap_n, (const void*)(uintptr_t)eng.asr.ws_begin,
+    int r = conv_save(&api_conv, api_snap_ids, (uint32_t)api_snap_n, (const void*)(uintptr_t)buf,
                       engine_conv_runs, &eng);
     api_conv_n = api_snap_n;   // (kept or not: not tried again for the same copy)
     if (r == 0)
@@ -511,7 +534,6 @@ static void api_conv_keep(void) {
     else if (r < 0)
         say("api: %s", api_conv.note[0] ? api_conv.note : "the conversation could not be kept on the disk");
 }
-#endif
 
 // Reads the prompt (n ids), starting from the saved state where the prompt begins with it. Returns as api_read.
 static int api_read_prompt(int fd, int n, int head, int tool_turn, float temp, int* cached) {
@@ -525,7 +547,10 @@ static int api_read_prompt(int fd, int n, int head, int tool_turn, float temp, i
     if (api_snap_n > 0 && same == api_snap_n && api_can_snap(0) && engine_state_copy(&eng, eng.asr.ws_begin, 0) == 0) {
 #endif
         *cached = api_snap_n, hit = 1;
-#ifndef GARLIC_27B
+#ifdef GARLIC_27B
+    } else if ((*cached = api_conv_use(n, head, 0)) > 0) {
+        hit = 1;
+#else
     } else if ((*cached = api_conv_use(n, head, api_pin_at(head))) > 0) {
         hit = 1;   // (kept on the disk, further than the second state reaches: it is the first copy now)
 #endif
@@ -554,11 +579,9 @@ static int api_read_prompt(int fd, int n, int head, int tool_turn, float temp, i
 // After an engine error: neither kept state is trusted
 static void api_keep_none(void) {
     api_snap_n = 0;
+    api_conv_n = 0;
     api_pin_n = 0;
     engine_pin_drop(&eng);
-#ifndef GARLIC_27B
-    api_conv_n = 0;
-#endif
 }
 
 static void api_error(int fd, const char* status_line, const char* message, const char* type, const char* code) {

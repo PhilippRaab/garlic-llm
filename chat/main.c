@@ -2615,7 +2615,6 @@ static void model_choose(void) {
 // (no futex), so turning it on before any thread starts is safe.
 #include "settings.inc"   // (1.21) OPTIONS: Settings
 
-#ifndef GARLIC_27B
 static const char* app_version(void) { return GARLIC_VERSION; }   // (api_run.inc: the conversation on the disk)
 
 // The conversation on the disk (api_run.inc, conv_disk.h). A test aid: /data/garlic_conv.txt holds "0" (nothing kept
@@ -2638,6 +2637,7 @@ static void conv_config(void) {
     free(f);
 }
 
+#ifndef GARLIC_27B
 // Test aid (/data/garlic_convtest.txt = "<tokens>", 2048 without a number): the conversation on the disk with the
 // real cache, once at start-up. A prompt of that many tokens is read and 16 tokens are drawn after it at temperature
 // 0. The state there and the cache of the prompt's positions go to the disk (files of their own, garlic_convtest*,
@@ -3085,8 +3085,8 @@ int main(void) {
                       DUAL_SELF == 27 ? "27b" : "9b", DUAL_SWITCH_SECS);
 #endif
     api_config();   // the OpenAI-compatible API (api.h), if it was left on; its jobs run in the loop below
-#ifndef GARLIC_27B
     conv_config();
+#ifndef GARLIC_27B
     conv_test();   // (a test aid: only with /data/garlic_convtest.txt)
 #endif
     // (1.22) the system prompt read now, its state saved: every new conversation starts from it
@@ -3125,9 +3125,7 @@ int main(void) {
         if (api_job_now) {   // an API request: the model answers it now, the chat waits
             api_job(api_job_now);
             api_done(api_job_now);
-#ifndef GARLIC_27B
             api_conv_keep();   // (the conversation on the disk: once the client has its answer)
-#endif
             prev = read_buttons();   // (a button still held from the wait is not a new press)
         }
         uint32_t buttons = read_buttons();
