@@ -236,10 +236,11 @@ typedef struct {
     // its norm (pf_xn), the projections (pf_a: DeltaNet input, q|k|v|gate or gate|up) and their products (pf_h:
     // attention or delta-rule output, SiLU(gate) * up)
     int pf, pf_off;               // batched prompt available; pf_off = 1: token by token (tests)
-    uint64_t pf_x, pf_xn, pf_a, pf_h;
+    uint64_t pf_x, pf_xn, pf_a, pf_h, pf_wy;
     const GpuKernel *k_mm4r, *k_mm3r, *k_rmsr, *k_silur, *k_sigr, *k_convr, *k_deltar;
     const GpuKernel *k_deltar_split, *k_deltar_norm;  // optional Neo prefill pair for the model's state format
     const GpuKernel *k_rmsq8, *k_siluq8, *k_sigq8;   // norm / SiLU / gate straight to int8 (verify.h), when in kernels.bin
+    const GpuKernel *k_deltar_wy, *k_deltar_wy_h, *k_deltar_wy_q8;
     double pf_seconds;            // GPU time of the last batched prompt (diagnostics)
     uint64_t submit_tsc;          // when the last submission went to the GPU (submit_go)
     // the fastest product kernel for each matrix shape, timed at start-up (engine.c mm_tune): [0] for batches of

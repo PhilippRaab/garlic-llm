@@ -54,6 +54,7 @@ int eng_lean;
 #define KARGS_BYTES ((eng_lean ? 2u : 4u) << 20)
 #define STEPS_PER_SUBMIT (eng_lean ? 16 : 40)
 #define PF_ROWS 32              // prompt tokens per batch (shaders/prefill.h; at most STEPS_PER_SUBMIT staging rows)
+#define WY_ROWS 32              // chunk size in shaders/delta_wy.h
 #define ALIGN_2MB (2ull << 20)
 #define ATT_BLOCK 64            // ATT_BLOCK in shaders/attn.h (MAX_SEQ comes from model.idx)
 #define ROW_CACHE 32768         // 27B Neo: 35 MiB of packed rows, plus 128 KiB of tags
@@ -259,6 +260,10 @@ static const GpuKernel* kernel(Engine* e, const char* name) {
     return NULL;
 }
 
+static const GpuKernel* prefill_wy_kernel(const Engine* e) {
+    return e->state8 ? e->k_deltar_wy_q8 : e->state16 ? e->k_deltar_wy_h : e->k_deltar_wy;
+}
+
 static int load_kernels(Engine* e, const char* dir) {
     char path[256];
     size_t size;
@@ -406,6 +411,7 @@ static int load_kernels(Engine* e, const char* dir) {
     e->k_rmsq8 = kernel_opt(e, "rmsnorm_q8_rows");
     e->k_siluq8 = kernel_opt(e, "silu_q8_rows");
     e->k_sigq8 = kernel_opt(e, "sig_q8_rows");
+    e->k_deltar_wy = kernel_opt(e, "delta_wy_rows");
     {   // /data/garlic_pf.txt = 0: the prompt token by token again, without rebuilding (the 16K context stays)
         size_t fs;
         char* sw = (char*)read_file("/data/garlic_pf.txt", &fs);
@@ -817,6 +823,13 @@ layout:;   // (again from here with 16K when 32K leaves too little)
             e->pin_cap = need;
             say("27B: API system prefix buffer %u MiB", (unsigned)(need >> 20));
         }
+    }
+
+    if (e->pf && prefill_wy_kernel(e)) {
+        uint64_t need = (uint64_t)e->n_vh * (4 * WY_ROWS * 128 + 128 * 128) * sizeof(float);
+        uint64_t off = (e->next + 255) & ~255ull;
+        if (need <= (8ull << 20) && off + need + ((uint64_t)eng_tail_mb << 20) <= e->mem_size)
+            e->pf_wy = gpu_alloc(e, need);
     }
 
     if (!e->rowtab) rows_drop(e);
@@ -1284,6 +1297,8 @@ static void pfproj(Engine* e, uint32_t idx, uint64_t Y, uint32_t n, uint32_t acc
 static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t n, uint32_t pos0, int sample,
                     float inv_temp, uint32_t seed) {
     uint32_t H = e->hidden;
+    const GpuKernel* wy = n >= WY_ROWS && e->pf_wy ? prefill_wy_kernel(e) : NULL;
+    const GpuKernel* deltar = wy ? wy : e->state8 ? e->k_deltar_q8 : e->state16 ? e->k_deltar_h : e->k_deltar;
     if (e->cpu_embed) {
         dispatch(e, e->k_copy, args(e, "ppu", stage, e->pf_x, n * H), n * H / 256, 256);
     } else {
@@ -1307,7 +1322,7 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
                      n, 256);
         else if (!nf)
             dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, b), e->pf_xn, H, (double)e->eps), n, 256);
-        if (!full) {   // Gated DeltaNet: input projection, conv + delta rule over the tokens in order, out projection
+        if (!full) {   // Gated DeltaNet: input projection, conv + delta rule over the tokens, out projection
             uint32_t ld = e->t[b + 2].rows;
             if (e->gdn_n > 10) {   // (the 27B: q | k | v | z rotated and ternary, then b | a after them in each row)
                 ld += e->t[b + 10].rows;
@@ -1318,16 +1333,22 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
             }
             dispatch(e, e->k_convr, args(e, "pppuuu", e->pf_a, W(e, b + 3), kc, (uint32_t)e->conv_n, ld, n),
                      (uint32_t)(e->conv_n + 255) / 256, 256);
-            int split = e->k_deltar_split && e->k_deltar_norm;
-            const GpuKernel* delta = e->state8 ? e->k_deltar_q8 : e->state16 ? e->k_deltar_h : e->k_deltar;
-            dispatch(e, split ? e->k_deltar_split : delta,
-                     args(e, "ppppppuufuu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->pf_h, e->n_kh,
-                          e->n_vh, (double)e->eps, ld, n),
-                     split ? 2 * e->n_vh : e->n_vh, split ? 128 : 256);
-            if (split)
-                dispatch(e, e->k_deltar_norm,
-                         args(e, "pppuufu", e->pf_a, W(e, b + 6), e->pf_h, e->n_kh, e->n_vh, (double)e->eps, ld),
-                         n * e->n_vh, 128);
+            if (wy) {
+                dispatch(e, wy,
+                         args(e, "ppppppuufuup", e->pf_a, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->pf_h,
+                              e->n_kh, e->n_vh, (double)e->eps, ld, n, e->pf_wy),
+                         e->n_vh, 256);
+            } else {
+                int split = e->k_deltar_split && e->k_deltar_norm;
+                dispatch(e, split ? e->k_deltar_split : deltar,
+                         args(e, "ppppppuufuu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->pf_h, e->n_kh,
+                              e->n_vh, (double)e->eps, ld, n),
+                         split ? 2 * e->n_vh : e->n_vh, split ? 128 : 256);
+                if (split)
+                    dispatch(e, e->k_deltar_norm,
+                             args(e, "pppuufu", e->pf_a, W(e, b + 6), e->pf_h, e->n_kh, e->n_vh, (double)e->eps, ld),
+                             n * e->n_vh, 128);
+            }
             mmr(e, b + 7, e->pf_h, e->pf_x, n, 1);
         } else {       // full attention: q | k | v | gate for all, then norms + RoPE + cache and attention per token
             uint32_t ld = e->t[b + 4].rows, nq = e->n_heads * e->head_dim, G = e->n_heads + 2 * e->n_kv, n_att = n;

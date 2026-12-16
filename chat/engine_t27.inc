@@ -270,6 +270,8 @@ static int t27_kernels(Engine* e) {
     e->k_probe = kernel(e, "probe_check");
     e->k_delta_h = kernel(e, "delta_step_h");
     e->k_deltar_h = kernel(e, "delta_rows_h");
+    e->k_deltar_wy_h = kernel_opt(e, "delta_wy_rows_h");
+    e->k_deltar_wy_q8 = kernel_opt(e, "delta_wy_rows_q8");
     if (e->state8 && (!(e->k_delta_q8 = kernel(e, "delta_step_q8")) || !(e->k_deltar_q8 = kernel(e, "delta_rows_q8"))))
         return -1;
     e->k_tmm = kernel_opt(e, T27_MM);

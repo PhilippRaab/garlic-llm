@@ -399,6 +399,39 @@ DELTA_Q8_ROWS(delta_rows_q8_split, DV / 2)
         BARRIER();                                                                                                \
     }
 
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void delta_wy_rows_h(global const float* x, global const float* A, global const float* dt_bias, global half_t* S_all,
+                     global const float* gw, global float* out, uint n_kh, uint n_vh, float eps, uint ldx, uint rows,
+                     global float* scratch) {
+    WY_LOCAL;
+    global half_t* S = S_all + (ulong)GID * DK * DV;
+    scratch += (ulong)GID * WY_STRIDE;
+    global float* state = scratch + WY_STATE;
+    for (uint i = LID; i < DK * DV; i += 256) state[i] = (float)S[i];
+    BARRIER();
+    WY_RUN;
+    for (uint i = LID; i < DK * DV; i += 256) S[i] = (half_t)state[i];
+}
+
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void delta_wy_rows_q8(global const float* x, global const float* A, global const float* dt_bias, global char* S_all,
+                      global const float* gw, global float* out, uint n_kh, uint n_vh, float eps, uint ldx, uint rows,
+                      global float* scratch) {
+    WY_LOCAL;
+    uint t = LID, vi = t & 127, k0 = (t >> 7) * 64;
+    global char* S8 = S_all + (ulong)GID * S8_HEAD;
+    global const float* SC = (global const float*)(S8 + DK * DV);
+    scratch += (ulong)GID * WY_STRIDE;
+    global float* state = scratch + WY_STATE;
+    for (uint i = t; i < DK * DV; i += 256) state[i] = (float)S8[i] * SC[i / 32];
+    BARRIER();
+    WY_RUN;
+    float st[64];
+#pragma unroll
+    for (uint i = 0; i < 64; i++) st[i] = state[(k0 + i) * DV + vi];
+    S8_STORE(S8, st, t, vi, k0, keys)
+}
+
 // ---- several tokens a pass (chat/engine_spec27.inc): the Gated DeltaNet over draft rows --------------------------
 // A pass runs the token and its drafts as rows. Row 0 goes through delta_rows_q8 and conv_silu_rows with one row, so
 // the state stored is the one after the token, whatever happens to the drafts. The draft rows then run from that
