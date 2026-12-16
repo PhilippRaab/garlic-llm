@@ -20,6 +20,7 @@ typedef struct {
 } GpuKernel;
 
 #define SWAR8_NV 6   // the 8-token SWAR variants (engine_swar.inc swar8_names)
+#define SWAR16_NV 2  // the 16-token SWAR variants (engine_swar.inc swar16_names)
 
 typedef struct {
     uint64_t off, size;
@@ -255,14 +256,15 @@ typedef struct {
     uint64_t bsum;                               // block sums of the current matrix-vector input
     // SWAR int4 x int8 products ("q4s", fmt 6; shaders/spec.h): the activations in int8 per block of 32 (x8, dx,
     // init) for up to PF_ROWS rows, the split-K partial sums, and per matrix shape and number of tokens (1..4, and
-    // 8: v8) the fastest kernel variant (swar_tune at start-up; engine_swar.inc)
+    // 8: v8, 16: v16) the fastest kernel variant (swar_tune at start-up; engine_swar.inc)
     int swar;
     const GpuKernel *k_qx8, *k_sumsplit, *k_swar[4][5], *k_swar3[4][5];   // q4s (fmt 6), q3s (fmt 8)
     // 8 tokens a read (shaders/swar8.h); NULL: not in kernels.bin, or /data/garlic_lotes.txt = 0
     const GpuKernel *k_swar8[SWAR8_NV], *k_swar38[SWAR8_NV];
+    const GpuKernel *k_swar16[SWAR16_NV], *k_swar316[SWAR16_NV];
     uint64_t x8, dx8, init8, yp;
     uint64_t yp_rows;                            // the largest rows x 4 tokens x 4 parts the partial sums take
-    struct { uint32_t rows, cols, fmt; uint8_t v[4], v8; } swar_tab[24];   // (v8 255: no groups of 8)
+    struct { uint32_t rows, cols, fmt; uint8_t v[4], v8, v16; } swar_tab[24];   // 255: no variant for that count
     int swar_n;
     // Ternary Bonsai 2.5 27B (model.idx "PMT5", engine_t27.inc): ternary matrices (fmt 9) on a rotated input, the
     // embedding rows on the disk (fmt 10), lm_head's rare rows on the disk with one probe row per group of them

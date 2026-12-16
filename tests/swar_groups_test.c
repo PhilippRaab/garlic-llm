@@ -1,6 +1,6 @@
 // Host test for chat/engine_swar.inc (the 9B's SWAR products), the file included as engine.c includes it, with stubs
 // for the GPU that log every dispatch: which kernels the prompt's products run, on which rows and with which buffers.
-// Groups of 8 tokens while 8 are left when the shape has an 8-token variant (swar_tune's v8), the rest in groups of
+// Groups of 16 and 8 tokens when the shape has the corresponding tuned variants, the rest in groups of
 // up to 4 as before; none of 8 when kernels.bin lacks them, /data/garlic_lotes.txt turned them off, the shape was not
 // timed, its variant is missing for the format, or swar_fixed is set. Split-K with 8 tokens: the parts go to yp and
 // sum_split adds 8 rows; a matrix taller than yp's rows runs the plain 8 waves instead.
@@ -89,6 +89,7 @@ static Tensor T[NT];
 static Engine E;
 static const char* const NEW8[7] = {"swar_mv8_w8",  "swar_mv8_w8_r4", "swar_mv8_w8_s2", "swar_mv8_w4_r2_o5",
                                     "swar3_mv8_w8", "swar3_mv8_w4",   "swar3_mv8_w4_r2"};
+static const char* const NEW16[] = {"swar_mv16_w4_r4", "swar_mv16_w8_r4", "swar3_mv16_w4_r4", "swar3_mv16_w8_r4"};
 #define X8 0x100000000ull
 #define DX8 0x200000000ull
 #define INIT8 0x300000000ull
@@ -110,6 +111,7 @@ static int setup(int on) {
     E.k_qx8 = named("quant_x8"), E.k_sumsplit = named("sum_split");
     E.x8 = X8, E.dx8 = DX8, E.init8 = INIT8, E.yp = YP, E.yp_rows = 12416;
     int n8 = swar8_kernels(&E, on);
+    swar16_kernels(&E, on);
     // the 9B's shapes, and a q4s one taller than yp's rows
     T[DOWN] = (Tensor){.rows = 4096, .cols = 12288, .fmt = 6, .scales = 0x1000, .gpu = 0x10000000};
     T[GATEUP] = (Tensor){.rows = 24576, .cols = 4096, .fmt = 8, .scales = 0x2000, .gpu = 0x20000000};
@@ -129,6 +131,7 @@ static int setup(int on) {
         E.swar_tab[k].rows = T[tab[k].i].rows, E.swar_tab[k].cols = T[tab[k].i].cols, E.swar_tab[k].fmt = T[tab[k].i].fmt;
         memcpy(E.swar_tab[k].v, tab[k].v, 4);
         E.swar_tab[k].v8 = tab[k].v8;
+        E.swar_tab[k].v16 = 255;
     }
     ndisp = 0, nbarrier = 0;
     return n8;
@@ -175,12 +178,13 @@ int main(int argc, char** argv) {
         printf("%s: %d kernels\n", argv[1], nhave);
     } else {
         for (int i = 0; i < 7; i++) snprintf(have[nhave++], 32, "%s", NEW8[i]);
+        for (int i = 0; i < 4; i++) snprintf(have[nhave++], 32, "%s", NEW16[i]);
     }
 
     // the 8-token kernels: q4s w8 / w8_r4 / w4_r2_o5 / w8_s2, q3s w8 / w4_r2 / w4, in their slots
-    CHECK(setup(1) == 7);
+    CHECK(setup(1) == (argc > 1 ? 6 + (kernel_opt(&E, NEW8[3]) != NULL) : 7));
     for (int v = 0; v < SWAR8_NV; v++) {
-        CHECK((E.k_swar8[v] != NULL) == (v < 4));
+        CHECK((E.k_swar8[v] != NULL) == (v < 4 && (v != 2 || kernel_opt(&E, NEW8[3]))));
         CHECK((E.k_swar38[v] != NULL) == (v == 0 || v >= 4));
         char nm[32];
         snprintf(nm, sizeof(nm), "swar_mv8_%s", swar8_names[v]);
@@ -225,6 +229,38 @@ int main(int argc, char** argv) {
     CHECK(ndisp == 3 && is_mv(1, "swar3_mv8_w4_r2", GATEUP, 0, Y0, 192, 256, 0, 0) &&
           is_mv(2, "swar3_mv8_w4_r2", GATEUP, 8, yrow(GATEUP, 8), 192, 256, 0, 0));
 
+    // Older blobs: a recorded 16-token selection is not usable when the symbol is missing.
+    setup(1);
+    E.swar_tab[0].v16 = 1;
+    E.k_swar16[1] = NULL;
+    swar_mm(&E, DOWN, 0x900000000ull, Y0, 16, 0, 0);
+    CHECK(ndisp == 3 && is_mv(1, "swar_mv8_w8_r4", DOWN, 0, Y0, 32, 512, 0, 0) &&
+          is_mv(2, "swar_mv8_w8_r4", DOWN, 8, yrow(DOWN, 8), 32, 512, 0, 0));
+
+    setup(1);
+    if (E.k_swar16[1] && E.k_swar316[0]) {
+        E.swar_tab[0].v16 = 1;
+        swar_mm(&E, DOWN, 0x900000000ull, Y0, 64, 1, GATE);
+        CHECK(ndisp == 5 && !strcmp(dlog[0].k, "quant_x8") && dlog[0].v[4] == 64 * 384 && dlog[0].v[5] == GATE);
+        for (int g = 0; g < 4; g++)
+            CHECK(is_mv(1 + g, NEW16[1], DOWN, 16 * g, yrow(DOWN, 16 * g), 32, 512, 1, GATE));
+
+        setup(1);
+        E.swar_tab[1].v16 = 0;
+        swar_mm(&E, GATEUP, 0x900000000ull, Y0, 16, 0, 0);
+        CHECK(ndisp == 2 && is_mv(1, NEW16[2], GATEUP, 0, Y0, 192, 256, 0, 0));
+
+        setup(1);
+        E.swar_tab[1].v16 = 0;
+        swar_mm(&E, GATEUP, 0x900000000ull, Y0, 29, 0, 0);
+        CHECK(ndisp == 5 && is_mv(1, NEW16[2], GATEUP, 0, Y0, 192, 256, 0, 0) &&
+              is_mv(2, "swar3_mv8_w4_r2", GATEUP, 16, yrow(GATEUP, 16), 192, 256, 0, 0) &&
+              is_mv(3, "swar3_mv4_w4", GATEUP, 24, yrow(GATEUP, 24), 192, 256, 0, 0) &&
+              is_mv(4, "swar3_mv1_w4", GATEUP, 28, yrow(GATEUP, 28), 192, 256, 0, 0));
+    } else {
+        CHECK(argc > 1 && !E.k_swar16[1] && !E.k_swar316[0]);
+    }
+
     // taller than yp's rows: split-K would not fit, the plain 8 waves
     setup(1);
     swar_mm(&E, TALL, 0x900000000ull, Y0, 8, 0, 0);
@@ -258,6 +294,7 @@ int main(int argc, char** argv) {
     // swar_fixed (tests: one variant everywhere): groups of 4 only
     setup(1);
     swar_fixed = 0;
+    E.swar_tab[0].v16 = 1;
     swar_mm(&E, DOWN, 0x900000000ull, Y0, 16, 0, 0);
     CHECK(ndisp == 5);
     for (int g = 0; g < 4; g++) CHECK(is_mv(1 + g, "swar_mv4_w4", DOWN, 4 * g, yrow(DOWN, 4 * g), 32, 256, 0, 0));
@@ -266,6 +303,7 @@ int main(int argc, char** argv) {
     // /data/garlic_lotes.txt = 0: no 8-token kernels, the batch of 32 in 8 groups of 4 as before
     CHECK(setup(0) == 0);
     for (int v = 0; v < SWAR8_NV; v++) CHECK(!E.k_swar8[v] && !E.k_swar38[v]);
+    for (int v = 0; v < SWAR16_NV; v++) CHECK(!E.k_swar16[v] && !E.k_swar316[v]);
     swar_mm(&E, DOWN, 0x900000000ull, Y0, 32, 0, 0);
     CHECK(ndisp == 17);
     for (int g = 0; g < 8; g++)

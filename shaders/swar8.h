@@ -163,10 +163,18 @@ SWAR_MVS(swar_mv8_w8_s2, 8, 8, 2)
 SWAR3_MVS(swar3_mv8_w8, 8, 8, 1)
 SWAR3_MVS(swar3_mv8_w4, 8, 4, 1)
 SWAR3_MVS_R(swar3_mv8_w4_r2, 8, 4, 1, 2)
+#ifndef SWAR8_NO_O5
 // spec.h's macros start with the keyword `kernel`: a macro of that name adds the attribute to the instance below it
 // (it does not expand itself again)
 #define kernel kernel __attribute__((amdgpu_waves_per_eu(5)))
 SWAR_MVS_R(swar_mv8_w4_r2_o5, 8, 4, 1, 2)
 #undef kernel
+#endif
+#ifdef SWAR16_KERNELS
+SWAR_MVS_R(swar_mv16_w4_r4, 16, 4, 1, 4)
+SWAR_MVS_R(swar_mv16_w8_r4, 16, 8, 1, 4)
+SWAR3_MVS_R(swar3_mv16_w4_r4, 16, 4, 1, 4)
+SWAR3_MVS_R(swar3_mv16_w8_r4, 16, 8, 1, 4)
+#endif
 #endif
 #endif
