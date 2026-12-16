@@ -112,6 +112,7 @@ static int setup(int on) {
     E.x8 = X8, E.dx8 = DX8, E.init8 = INIT8, E.yp = YP, E.yp_rows = 12416;
     int n8 = swar8_kernels(&E, on);
     swar16_kernels(&E, on);
+    swar_gemm_kernels(&E, on);
     // the 9B's shapes, and a q4s one taller than yp's rows
     T[DOWN] = (Tensor){.rows = 4096, .cols = 12288, .fmt = 6, .scales = 0x1000, .gpu = 0x10000000};
     T[GATEUP] = (Tensor){.rows = 24576, .cols = 4096, .fmt = 8, .scales = 0x2000, .gpu = 0x20000000};
@@ -309,6 +310,35 @@ int main(int argc, char** argv) {
     for (int g = 0; g < 8; g++)
         CHECK(is_mv(1 + 2 * g, "swar_mv4_w8_s2", DOWN, 4 * g, YP, 64, 512, 0, 0) &&
               is_sum(2 + 2 * g, yrow(DOWN, 4 * g), 4 * 4096, 2, 0, 0));
+
+    // A Neo batch uses GEMM only at a winning size, with strips for the tail.
+    for (int i = 0; i < 2; i++) {
+        const char* name = i ? "swar_gemm16_q3s" : "swar_gemm16_q4s";
+        if (!kernel_opt(&E, name)) snprintf(have[nhave++], 32, "%s", name);
+    }
+    for (int s = 0; s < 3; s++) {
+        uint32_t n = 16u << s;
+        for (int i = 0; i < 2; i++) {
+            int ti = i ? GATEUP : DOWN;
+            const char* name = i ? "swar_gemm16_q3s" : "swar_gemm16_q4s";
+            setup(1);
+            E.swar_tab[i].gemm = 1u << s;
+            swar_mm(&E, ti, 0x900000000ull, Y0, n, 1, GATE);
+            CHECK(ndisp == 2 && nbarrier == 2 && dlog[0].v[4] == n * T[ti].cols / 32 &&
+                  is_mv(1, name, ti, 0, Y0, (T[ti].rows / 128) * (n / 16), 256, 1, GATE));
+        }
+    }
+    setup(1);
+    E.swar_tab[0].gemm = 2;   // only 32 won
+    swar_groups(&E, &T[DOWN], T[DOWN].gpu, 40, Y0, 1, GATE);
+    CHECK(ndisp == 2 && nbarrier == 1 && is_mv(0, "swar_gemm16_q4s", DOWN, 0, Y0, 64, 256, 1, GATE) &&
+          is_mv(1, "swar_mv8_w8_r4", DOWN, 32, yrow(DOWN, 32), 32, 512, 1, GATE));
+    setup(1);
+    E.swar_tab[0].gemm = 1;   // 16's result must not override a loss at 32
+    swar_groups(&E, &T[DOWN], T[DOWN].gpu, 32, Y0, 0, 0);
+    CHECK(ndisp == 4 && is_mv(0, "swar_mv8_w8_r4", DOWN, 0, Y0, 32, 512, 0, 0));
+    setup(0);
+    CHECK(!E.k_swar_gemm && !E.k_swar3_gemm);
 
     // an older kernels.bin (no swar_mv8_*): the same
     nhave = 0;

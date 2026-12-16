@@ -263,9 +263,10 @@ typedef struct {
     // 8 tokens a read (shaders/swar8.h); NULL: not in kernels.bin, or /data/garlic_lotes.txt = 0
     const GpuKernel *k_swar8[SWAR8_NV], *k_swar38[SWAR8_NV];
     const GpuKernel *k_swar16[SWAR16_NV], *k_swar316[SWAR16_NV];
+    const GpuKernel *k_swar_gemm, *k_swar3_gemm;
     uint64_t x8, dx8, init8, yp;
     uint64_t yp_rows;                            // the largest rows x 4 tokens x 4 parts the partial sums take
-    struct { uint32_t rows, cols, fmt; uint8_t v[4], v8, v16; } swar_tab[24];   // 255: no variant for that count
+    struct { uint32_t rows, cols, fmt; uint8_t v[4], v8, v16, gemm; } swar_tab[24];   // gemm: bits for 16/32/64
     int swar_n;
     // Ternary Bonsai 2.5 27B (model.idx "PMT5", engine_t27.inc): ternary matrices (fmt 9) on a rotated input, the
     // embedding rows on the disk (fmt 10), lm_head's rare rows on the disk with one probe row per group of them

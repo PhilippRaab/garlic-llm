@@ -88,6 +88,7 @@ static void rows_load(Engine* e, ProgressFn progress, void* user);
 static const GpuKernel* kernel_opt(Engine* e, const char* name);
 static int swar8_kernels(Engine* e, int on);
 static int swar16_kernels(Engine* e, int on);
+static int swar_gemm_kernels(Engine* e, int on);
 static int t27_kernels(Engine* e);
 static uint64_t t27_yp27_bytes(const Engine* e);
 static int t27_setup(Engine* e);
@@ -345,7 +346,9 @@ static int load_kernels(Engine* e, const char* dir) {
         char* sw = (char*)read_file("/data/garlic_lotes.txt", &fs);
         int off = sw && fs && sw[0] == '0', n8 = swar8_kernels(e, !off);
         int n16 = swar16_kernels(e, !off);
+        int ng = swar_gemm_kernels(e, !off && e->neo);
         free(sw);
+        if (ng) say("SWAR products: %d optional 2D GEMM kernels (tuned at start-up)", ng);
         say("SWAR products: %s", off ? "4 tokens a read (/data/garlic_lotes.txt)"
                                    : n16 && n8 ? "up to 16 tokens a read"
                                    : n8 ? "8 tokens a read, the rest 4" : "4 tokens a read (kernels.bin)");
@@ -2064,6 +2067,69 @@ static uint8_t swar_tune16(Engine* e, const Tensor* t, uint64_t w, int v8, int v
     return pick;
 }
 
+// Compare to the best 8-token strip and to the actual fallback if it is different.
+// All timings exclude quant_x8 and include the same final barrier as swar_groups.
+static int swar_tune_gemm(Engine* e, const Tensor* t, uint64_t w, const GpuKernel* k, uint32_t n, int v8) {
+    uint32_t nb = t->cols / 32;
+    begin(e);
+    dispatch(e, e->k_qx8, args(e, "ppppup", e->pf_h, e->x8, e->dx8, e->init8, n * nb, (uint64_t)0),
+             (n * nb + 255) / 256, 256);
+    if (submit(e)) return 0;
+
+    int fallback8 = swar_variant_wide(e, t, 8) == v8 && swar_variant_wide(e, t, 16) < 0;
+    float ref[2048], mx = 0.0f;
+    const volatile float* Y = (const volatile float*)(uintptr_t)e->pf_a;
+    uint64_t ny = (uint64_t)n * t->rows, stride = (ny / 2048) | 1;
+    double strip = 0, fallback = 0, gemm = 0;
+    for (int mode = 0; mode < 3; mode++) {
+        if (mode == 1 && fallback8) {
+            fallback = strip;
+            continue;
+        }
+        begin(e);
+        for (int rep = 0; rep < 3; rep++) {
+            if (mode == 0) {
+                for (uint32_t t0 = 0; t0 < n; t0 += 8) swar_chunk(e, t, w, v8, 8, t0, e->pf_a, 0, 0);
+            } else if (mode == 1) {
+                swar_strip_groups(e, t, w, 0, n, e->pf_a, 0, 0);
+            } else {
+                swar_gemm_dispatch(e, k, t, w, n, e->pf_a, 0, 0);
+            }
+            dispatch_barrier(e);
+        }
+        if (submit(e)) return 0;
+        double dt = e->last_gpu_seconds / 3;
+        if (mode == 0) {
+            strip = dt;
+            for (uint32_t j = 0; j < 2048 && j * stride < ny; j++) {
+                float a = Y[j * stride];
+                if (!isfinite(a)) return 0;
+                ref[j] = a;
+                mx = fmaxf(mx, fabsf(a));
+            }
+        } else if (mode == 1) {
+            fallback = dt;
+        } else {
+            gemm = dt;
+        }
+    }
+    float md = 0.0f;
+    for (uint32_t j = 0; j < 2048 && j * stride < ny; j++) {
+        float a = Y[j * stride];
+        if (!isfinite(a)) {
+            md = INFINITY;
+            break;
+        }
+        md = fmaxf(md, fabsf(a - ref[j]));
+    }
+    int ok = md <= 1e-4f * (mx > 0.0f ? mx : 1.0f);
+    int pick = ok && gemm < strip && gemm < fallback;
+    say("swar tune %s %ux%u n=%u strip8 %.3f fallback %.3f gemm %.3f ms -> %s%s",
+        t->fmt == 8 ? "q3s" : "q4s", t->rows, t->cols, n, strip * 1e3, fallback * 1e3, gemm * 1e3,
+        pick ? "gemm" : "strips", ok ? "" : " (WRONG)");
+    return pick;
+}
+
 // For each q4s matrix shape (and the extra shapes spec_load adds) and 1..4 tokens, time the SWAR variants
 // (4 / 8 / 16 waves per tile, split-K in 2 or 4 parts; 3 runs each, the input a fixed pattern) and keep the fastest
 // whose result matches the first one (sampled, relative difference under 1e-4). Then 8 tokens (swar8.h's variants,
@@ -2082,6 +2148,7 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
     int ent = e->swar_n++;
     e->swar_tab[ent].rows = t.rows, e->swar_tab[ent].cols = t.cols, e->swar_tab[ent].fmt = t.fmt;
     e->swar_tab[ent].v8 = e->swar_tab[ent].v16 = 255;
+    e->swar_tab[ent].gemm = 0;
     Tensor t8 = t;   // (8 tokens: 8 rows of output)
     while ((uint64_t)4 * t.rows > pf_a_floats) t.rows = (t.rows / 2) & ~127u;   // (timed on the first rows)
     while ((uint64_t)8 * t8.rows > pf_a_floats) t8.rows = (t8.rows / 2) & ~127u;
@@ -2090,6 +2157,15 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
     for (int v = 0; v < SWAR16_NV; v++) any16 |= k16[v] != NULL;
     int try16 = any16 && e->pf_rows >= 16 && 16ull * t.cols <= pf_h_floats && 16ull * shape->rows <= pf_a_floats;
     uint32_t xr = try16 ? 16 : (uint64_t)8 * t.cols <= pf_h_floats ? 8 : 4;
+    const GpuKernel* kg = swar_gemm_kernel(e, shape);
+    uint32_t ng = 0;
+    if (kg) {
+        for (uint32_t n = 16; n <= 64 && n <= e->pf_rows; n *= 2) {
+            if ((uint64_t)n * shape->cols > pf_h_floats || (uint64_t)n * shape->rows > pf_a_floats) break;
+            ng = n;
+        }
+        if (ng > xr) xr = ng;
+    }
     float* X = (float*)(uintptr_t)e->pf_h;
     for (uint32_t k = 0; k < xr * t.cols; k++) X[k] = (float)(((k * 2654435761u) >> 16) & 1023) / 512.0f - 1.0f;
     __asm__ volatile("sfence" ::: "memory");
@@ -2182,6 +2258,9 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
         int v4 = e->swar_tab[ent].v8 == 255 ? e->swar_tab[ent].v[3] : -1;
         e->swar_tab[ent].v16 = swar_tune16(e, shape, w, v8, v4);
     }
+    if (v8 < SWAR8_NV)
+        for (uint32_t n = 16; n <= ng; n *= 2)
+            if (swar_tune_gemm(e, shape, w, kg, n, v8)) e->swar_tab[ent].gemm |= 1u << swar_gemm_size(n);
 }
 
 static void swar_tune(Engine* e) {
