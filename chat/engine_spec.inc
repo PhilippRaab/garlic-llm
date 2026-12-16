@@ -354,13 +354,19 @@ static void mtp_rows(Engine* e, uint64_t E, uint64_t Hs, uint32_t c, uint32_t i0
     PROF_TAG("m:qkv");
     HEAD_MM(MT_QKV, s->xn, e->pf_a, c, 0);
     PROF_TAG("m:att");
-    for (uint32_t r = 0; r < c; r++) {
-        uint64_t q = e->pf_a + (uint64_t)r * ld * 4;
-        dispatch(e, e->k_qk_tq,
-                 args(e, "pppppppuuufp", q, SW(e, MT_Q_NORM), SW(e, MT_K_NORM), e->rope, s->kc, s->vc, e->tq_tab, i0 + r,
-                      e->n_heads, e->n_kv, (double)e->eps, s->tq_split),
-                 G, 64);
-    }
+    if (s->k_qkr) {   // all the rows at once (verify.h: row r at i0 + r, its cache block of its own position)
+        dispatch(e, s->k_qkr,
+                 args(e, "puppppppuuufp", e->pf_a, ld, SW(e, MT_Q_NORM), SW(e, MT_K_NORM), e->rope, s->kc, s->vc,
+                      e->tq_tab, i0, e->n_heads, e->n_kv, (double)e->eps, s->tq_split),
+                 G * c, 64);
+    } else
+        for (uint32_t r = 0; r < c; r++) {
+            uint64_t q = e->pf_a + (uint64_t)r * ld * 4;
+            dispatch(e, e->k_qk_tq,
+                     args(e, "pppppppuuufp", q, SW(e, MT_Q_NORM), SW(e, MT_K_NORM), e->rope, s->kc, s->vc, e->tq_tab,
+                          i0 + r, e->n_heads, e->n_kv, (double)e->eps, s->tq_split),
+                     G, 64);
+        }
     int lng = ((s->fast & FAST_LONG) || attn_long_must(e)) &&
               attn_long(e, e->pf_a, ld, s->kc, s->vc, s->tq_split, i0, c, s->att, nq);
     uint32_t c_att = lng ? 0 : c;
@@ -634,11 +640,18 @@ static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float 
                 }
             } else {
                 PROF_TAG("qk");
-                for (uint32_t r = 0; r < n; r++)
-                    dispatch(e, e->k_qk_tq,
-                             args(e, "pppppppuuufp", e->pf_a + (uint64_t)r * ld * 4, W(e, b + 2), W(e, b + 3), e->rope, kc,
-                                  vc, e->tq_tab, pos + r, e->n_heads, e->n_kv, (double)e->eps, e->tq_split),
-                             G, 64);
+                if (s->k_qkr) {   // (the rows kernel on its own: no FAST_ATTN needed)
+                    dispatch(e, s->k_qkr,
+                             args(e, "puppppppuuufp", e->pf_a, ld, W(e, b + 2), W(e, b + 3), e->rope, kc, vc, e->tq_tab,
+                                  pos, e->n_heads, e->n_kv, (double)e->eps, e->tq_split),
+                             G * n, 64);
+                } else
+                    for (uint32_t r = 0; r < n; r++)
+                        dispatch(e, e->k_qk_tq,
+                                 args(e, "pppppppuuufp", e->pf_a + (uint64_t)r * ld * 4, W(e, b + 2), W(e, b + 3),
+                                      e->rope, kc, vc, e->tq_tab, pos + r, e->n_heads, e->n_kv, (double)e->eps,
+                                      e->tq_split),
+                                 G, 64);
                 PROF_TAG("attn");
                 int lng = ((F & FAST_LONG) || attn_long_must(e)) &&
                           attn_long(e, e->pf_a, ld, kc, vc, e->tq_split, pos, n, e->pf_h, nq);
