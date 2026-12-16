@@ -481,3 +481,15 @@ void delta_rows_norm(global const float* x, global const float* gw, global float
     *dst = delta_apply_norm(o, delta_sum128(red, t), eps, gw[t], z);
 }
 #endif
+
+#include "delta_wy.h"
+
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void delta_wy_rows(global const float* x, global const float* A, global const float* dt_bias, global float* S_all,
+                   global const float* gw, global float* out, uint n_kh, uint n_vh, float eps, uint ldx, uint rows,
+                   global float* scratch) {
+    WY_LOCAL;
+    global float* state = S_all + (ulong)GID * DK * DV;
+    scratch += (ulong)GID * WY_STRIDE;
+    WY_RUN;
+}
