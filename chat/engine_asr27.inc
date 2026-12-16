@@ -121,7 +121,7 @@ int asr27_load(Engine* e, const char* dir, int model, int prompt) {
     uint64_t* to = malloc((size_t)nt * 16 + 16);
     uint64_t* ma = malloc((size_t)m * 16 + 16);
     LendPlan pl;
-    int planned = -1, head = 0;
+    int planned = -1, head = 0, pin_lent = 0;
     if (to && ma) {
         uint64_t *te = to + nt, *ms = ma + m, hlo = 0;
         for (uint32_t i = 0; i < nt; i++) {   // (insertion sort by offset: the index is in the file's order already)
@@ -135,11 +135,17 @@ int asr27_load(Engine* e, const char* dir, int model, int prompt) {
         // what the cache still stands for: the conversation (where its last write ended) and the kept states
         int keep = e->kv_high > e->snap_n ? e->kv_high : e->snap_n;
         if (e->park_n > keep) keep = e->park_n;
+        if (e->pin_n > keep) keep = e->pin_n;
         head = spec27_lendable(e, &hlo);
-        LendState st = {(uint64_t)(uintptr_t)e->mem, e->mem_size, e->next, e->kv_all, e->tq_split, e->max_seq / 8192,
+        LendState st = {(uint64_t)(uintptr_t)e->mem, gpu_limit(e), e->next, e->kv_all, e->tq_split, e->max_seq / 8192,
                         (uint32_t)keep, e->snap_n ? e->snap_floor : 0, e->park_n ? e->park_floor : 0, head, hlo,
                         A27_MARGIN};
         planned = lend_plan(&st, ma, ms, (int)m, to, te, (int)nt, work, &pl);
+        if (planned && st.size < e->mem_size) {
+            st.size = e->mem_size;
+            planned = lend_plan(&st, ma, ms, (int)m, to, te, (int)nt, work, &pl);
+            pin_lent = !planned;
+        }
     }
     free(to), free(ma);
     if (planned) {
@@ -158,6 +164,7 @@ int asr27_load(Engine* e, const char* dir, int model, int prompt) {
     for (int i = 0; i < k; i++) e->a27_lent[i] = (uint32_t)pl.run[i];
     e->a27_head = head;
     e->a27_state = 1;
+    if (pin_lent || head) engine_pin_drop(e);   // the buffer or the head's KV for the prefix was lent
     if (head) spec27_suspend();
     uint64_t lent = 0;
     for (int h = 0; h < pl.nh; h++) lent += pl.hole[h].size;

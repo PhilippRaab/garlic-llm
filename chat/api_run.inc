@@ -35,8 +35,8 @@
 // cache's last block); the engine drops it then, and the next request reads its prompt whole. Every piece of a
 // prompt is read with the same seed, so a reply with a seed does not depend on where the reading began.
 //
-// The 9B with a second block of GPU memory keeps a second state (engine_pin_save, a buffer of its own in the engine's
-// block): the state where the prompt's first system message ends -- with tools, the message that holds them. An
+// The 9B with a second block and the 27B in Neo mode can keep a second state (engine_pin_save, in its own buffer):
+// the state where the prompt's first system message ends -- with tools, the message that holds them. An
 // agent's instructions and tools are the same in every request and thousands of tokens long, while its conversation
 // changes (a new task, a history the client cut): then the copy above does not match, and the prompt is read from the
 // end of the instructions on. That state lasts until something writes a position before it (the engine drops it,
@@ -62,10 +62,10 @@
 static uint32_t api_ids[API_IDS];        // the prompt of a job
 static uint32_t api_snap_ids[API_IDS];   // the ids the saved state stands for (api_snap_n of them, main.c)
 static int api_sys_end;                  // where the prompt's first system message ends (api_prompt; 0: it has none)
-#ifndef GARLIC_27B
 #define API_PIN_MIN 256                  // the shortest instructions worth a state of their own
 static uint32_t api_pin_ids[API_IDS];    // the ids the second state stands for
 static int api_pin_n;                    // how many (0: none); the engine's pin_n says whether it still stands
+#ifndef GARLIC_27B
 // The conversation on the disk. main.c sets the four numbers from /data/garlic_conv.txt before the first request.
 #ifndef API_CONV_PREFIX
 #define API_CONV_PREFIX "/data/garlic_conv"   // its files: garlic_conv0.pt, garlic_conv0.kv, ... garlic_conv.use
@@ -406,15 +406,19 @@ static void api_snap_save(int head) {
 #endif
 }
 
-#ifndef GARLIC_27B
 // Whether the state after at positions, the end of the instructions, can have the second place
 static int api_can_pin(int at) { return eng.qwen35 && eng.pin_cap && at >= API_PIN_MIN; }
+
+// How far the second state would take this prompt (0: it would not be used)
+static int api_pin_at(int head) {
+    if (api_pin_n <= 0 || eng.pin_n != api_pin_n || api_pin_n >= head) return 0;
+    return memcmp(api_ids, api_pin_ids, (size_t)api_pin_n * sizeof(uint32_t)) ? 0 : api_pin_n;
+}
 
 // The second state put back, if the prompt begins with the ids it stands for (and they end before head)
 static int api_pin_use(int head) {
     if (api_pin_n > 0 && eng.pin_n != api_pin_n) api_pin_n = 0;   // (something wrote before it: the engine dropped it)
-    if (api_pin_n <= 0 || api_pin_n >= head) return 0;
-    if (memcmp(api_ids, api_pin_ids, (size_t)api_pin_n * sizeof(uint32_t))) return 0;
+    if (!api_pin_at(head)) return 0;
     if (engine_pin_load(&eng)) {
         api_pin_n = 0;
         return 0;
@@ -431,12 +435,7 @@ static void api_pin_save(int at) {
     say("api: the state after the instructions (%d tokens) kept apart for other conversations", at);
 }
 
-// How far the second state would take this prompt (0: it would not be used)
-static int api_pin_at(int head) {
-    if (api_pin_n <= 0 || eng.pin_n != api_pin_n || api_pin_n >= head) return 0;
-    return memcmp(api_ids, api_pin_ids, (size_t)api_pin_n * sizeof(uint32_t)) ? 0 : api_pin_n;
-}
-
+#ifndef GARLIC_27B
 // ---- the conversation on the disk -----------------------------------------------------------------------------------
 // Whether conversations are kept on the disk; the first call opens the store (files of another model, cache or
 // version of the app are removed then)
@@ -523,23 +522,21 @@ static int api_read_prompt(int fd, int n, int head, int tool_turn, float temp, i
 #ifndef GARLIC_27B
     } else if ((*cached = api_conv_use(n, head, api_pin_at(head))) > 0) {
         hit = 1;   // (kept on the disk, further than the second state reaches: it is the first copy now)
+#endif
     } else if (api_pin_use(head)) {   // (another conversation with the same instructions)
         api_snap_n = 0;
         *cached = api_pin_n;
-#endif
     } else {
         api_snap_n = 0;
         engine_reset(&eng);
     }
     int from = *cached;
-#ifndef GARLIC_27B
     if (api_sys_end > from && api_sys_end < head && api_can_pin(api_sys_end)) {   // (reading passes their end)
         int r = api_read(fd, from, api_sys_end, temp);
         if (r) return r;
         api_pin_save(api_sys_end);
         from = api_sys_end;
     }
-#endif
     int keep = head > from && head < n && api_can_snap(head);   // (a new state to keep: up to this turn's assistant)
     int r = api_read(fd, from, keep ? head : n, temp);
     if (r || !keep) return r;
@@ -551,9 +548,9 @@ static int api_read_prompt(int fd, int n, int head, int tool_turn, float temp, i
 // After an engine error: neither kept state is trusted
 static void api_keep_none(void) {
     api_snap_n = 0;
-#ifndef GARLIC_27B
     api_pin_n = 0;
     engine_pin_drop(&eng);
+#ifndef GARLIC_27B
     api_conv_n = 0;
 #endif
 }

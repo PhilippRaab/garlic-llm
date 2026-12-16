@@ -89,10 +89,10 @@ static int t27_snap_keeps(const Engine* e, int snap_n, int pos0, int n) {
     return pos0 + n <= keep + (int)e->win_ring;
 }
 
-// ---- the parked state (engine.h park_*: the API's prompt cache, and "Pensar") ---------------------------------------
+// ---- the parked and pinned states (engine.h park_* and pin_*) ------------------------------------------------------
 // Its bytes: the Gated DeltaNet state as state_copy lays it out (`state` bytes, engine_state_size), then each windowed
-// layer's ring whole (256-aligned): a conversation put back at park_n needs their keys of park_n - win + 1 .. park_n - 1,
-// and the positions after park_n take those slots (t27_snap_keeps).
+// layer's ring whole (256-aligned): a conversation put back at n needs their keys of n - win + 1 .. n - 1,
+// and positions after n can take those slots (t27_snap_keeps).
 static uint64_t t27_park_bytes(const Engine* e, uint64_t state) {
     uint64_t n = (state + 255) & ~255ull, ring = (t27_ring_bytes(e, NULL) + 255) & ~255ull;
     for (uint32_t i = 0; e->win && i < e->n_layers; i++)
@@ -115,7 +115,7 @@ static uint64_t t27_park_place(const Engine* e, uint64_t bytes, uint32_t* reach)
     return at;
 }
 
-// The windowed layers' rings copied to buf on (save 1) or back from it: dispatches in the caller's submission.
+// The windowed layers' rings copied to a park or pin (save 1) or back from it: dispatches in the caller's submission.
 static void t27_park_rings(Engine* e, uint64_t buf, int save) {
     uint64_t rb = t27_ring_bytes(e, NULL), step = (rb + 255) & ~255ull;
     uint32_t n = (uint32_t)(rb / 4);

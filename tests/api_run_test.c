@@ -39,21 +39,21 @@ typedef struct {
     int park_n;                   // the parked state (engine.h park_*)
     uint32_t park_floor;
     uint32_t park_reach;          // the test's: the park's floor, 0 = no place for it
-#else
+#endif
     uint64_t pin_cap;             // the second kept state's place (engine.h pin_*; 0: none, as without a second block)
     int pin_n;
-#endif
 } MockEngine;
 static MockEngine eng = {.qwen35 = 1, .ctx_limit = 4096, .eos = 1005, .eos2 = EOS2};
 static int api_snap_n;   // (main.c's)
 static int saves, restores, restored_at;   // the state copies of the mock engine, and where reading went on after one
+static int pin_saves, pin_loads;
 #ifndef GARLIC_27B
 // ---- the 9B: a mock model with a state worth keeping ---------------------------------------------------------------
 // The model's state is a hash of every id fed, in order (m_state); its attention cache the ids by position (m_kv).
 // With model_on it draws every token from both (m_draw): a state put back at the wrong place, or a cache that
 // something else wrote meanwhile, gives another reply than reading the whole prompt. The two kept states are copies
 // of m_state: the dictation memory's (m_snap) and the engine's pin (m_pin), which a write before it drops.
-static int model_on, pin_saves, pin_loads;
+static int model_on;
 static uint32_t m_state, m_kv[65536], m_snap, m_pin;
 static uint32_t m_mix(uint32_t h, uint32_t v) {
     h ^= v + 0x9e3779b9u + (h << 6) + (h >> 2);
@@ -156,9 +156,10 @@ static int engine_lm_pack(MockEngine* e, int code) {
 #define M_RING 64
 static int model_on, park_rings_off;   // (park_rings_off: a park without the rings, to see that the test notices)
 static uint32_t m_state, m_kv[32768], m_ring[M_RING][2];
-static struct {
+typedef struct {
     uint32_t state, ring[M_RING][2];
-} m_park;
+} MockCopy;
+static MockCopy m_park, m_pin;
 static uint32_t m_mix(uint32_t h, uint32_t v) {
     h ^= v + 0x9e3779b9u + (h << 6) + (h >> 2);
     return h * 0x85ebca6bu;
@@ -178,6 +179,7 @@ static uint32_t m_draw(int p, float temperature, unsigned sd) {   // the token a
     return h % 40 == 0 ? IM_END : 'a' + 1 + h % 26;
 }
 static void m_touch(MockEngine* e, int pos0, int n) {   // (engine_kv_touch)
+    if (e->pin_n && pos0 < e->pin_n) e->pin_n = 0;
     if (e->park_n && (pos0 < e->park_n || pos0 + n > (int)e->park_floor)) e->park_n = 0;
     if (e->park_reach && pos0 + n > (int)e->park_reach) m_park.state ^= 0x5bd1e995u;   // (the cache wrote there)
 }
@@ -201,6 +203,22 @@ static int engine_park_load(MockEngine* e) {
     restores++, restored_at = -2;
     return 0;
 }
+static int engine_pin_save(MockEngine* e, int n) {
+    if (!e->pin_cap || n <= 0) return -1;
+    m_pin.state = m_state;
+    memcpy(m_pin.ring, m_ring, sizeof(m_ring));
+    e->pin_n = n;
+    pin_saves++;
+    return 0;
+}
+static int engine_pin_load(MockEngine* e) {
+    if (!e->pin_n) return -1;
+    m_state = m_pin.state;
+    memcpy(m_ring, m_pin.ring, sizeof(m_ring));
+    pin_loads++, restored_at = -2;
+    return 0;
+}
+static void engine_pin_drop(MockEngine* e) { e->pin_n = 0; }
 #endif
 typedef struct {
     int dummy;
@@ -421,9 +439,7 @@ static void run_job(const char* body, const uint32_t* sc, int sc_len) {
     fed = 0;
     close_fed = 0;
     saves = restores = 0, restored_at = -1;
-#ifndef GARLIC_27B
     pin_saves = pin_loads = 0;
-#endif
     ApiJob job;
     memset(&job, 0, sizeof(job));
     job.body = (char*)body;
@@ -1107,6 +1123,15 @@ static void test_kept_state(void) {
     CHECK(saves == 0 && api_snap_n == 0 && prompt_len_seen == 27);
 }
 
+// A request whose system message is sys_len bytes of fill, with the messages after it and the rest of the body
+static const char* pin_body(char* b, size_t cap, int sys_len, char fill, const char* messages, const char* rest) {
+    size_t n = (size_t)snprintf(b, cap, "{\"messages\":[{\"role\":\"system\",\"content\":\"");
+    memset(b + n, fill, (size_t)sys_len);
+    n += (size_t)sys_len;
+    snprintf(b + n, cap - n, "\"},%s],\"temperature\":0,\"max_tokens\":24%s}", messages, rest);
+    return b;
+}
+
 #ifndef GARLIC_27B
 // ---- the 9B: the second kept state, where the instructions end (the engine's pin) ---------------------------------
 // The reply's text of the last answer
@@ -1115,15 +1140,6 @@ static void reply_text(char* out, size_t cap) {
     const char* e = m ? strchr(m + 11, '"') : NULL;
     out[0] = 0;
     if (m && e && (size_t)(e - m - 11) < cap) snprintf(out, cap, "%.*s", (int)(e - m - 11), m + 11);
-}
-
-// A request whose system message is sys_len bytes of fill, with the messages after it and the rest of the body
-static const char* pin_body(char* b, size_t cap, int sys_len, char fill, const char* messages, const char* rest) {
-    size_t n = (size_t)snprintf(b, cap, "{\"messages\":[{\"role\":\"system\",\"content\":\"");
-    memset(b + n, fill, (size_t)sys_len);
-    n += (size_t)sys_len;
-    snprintf(b + n, cap - n, "\"},%s],\"temperature\":0,\"max_tokens\":24%s}", messages, rest);
-    return b;
 }
 
 static void pin_none(void) {   // nothing kept from the requests before
@@ -1529,7 +1545,9 @@ static void test_64k(void) {
 // What a run leaves that the next one reads: the model, the park, the API's ids and the seed.
 typedef struct {
     uint32_t state, kv[32768], ring[M_RING][2], park_state, park_ring[M_RING][2], snap_ids[API_IDS];
-    int park_n, snap_n;
+    int park_n, snap_n, pin_n, api_pin_n;
+    MockCopy pin;
+    uint32_t pin_ids[API_IDS];
     uint32_t park_floor;
     unsigned seed;
 } World;
@@ -1541,6 +1559,8 @@ static void world_save(World* w) {
     memcpy(w->park_ring, m_park.ring, sizeof(m_ring));
     memcpy(w->snap_ids, api_snap_ids, sizeof(api_snap_ids));
     w->park_n = eng.park_n, w->park_floor = eng.park_floor, w->snap_n = api_snap_n, w->seed = seed;
+    w->pin = m_pin, w->pin_n = eng.pin_n, w->api_pin_n = api_pin_n;
+    memcpy(w->pin_ids, api_pin_ids, sizeof(api_pin_ids));
 }
 static void world_load(const World* w) {
     m_state = w->state, m_park.state = w->park_state;
@@ -1549,6 +1569,8 @@ static void world_load(const World* w) {
     memcpy(m_park.ring, w->park_ring, sizeof(m_ring));
     memcpy(api_snap_ids, w->snap_ids, sizeof(api_snap_ids));
     eng.park_n = w->park_n, eng.park_floor = w->park_floor, api_snap_n = w->snap_n, seed = w->seed;
+    m_pin = w->pin, eng.pin_n = w->pin_n, api_pin_n = w->api_pin_n;
+    memcpy(api_pin_ids, w->pin_ids, sizeof(api_pin_ids));
 }
 
 // The response body without the per-run ids, time and cached prefix length.
@@ -1579,7 +1601,8 @@ static int whole_len, kept_read;   // the prompt's tokens read without the copy,
 // same (and a whole 200 reply). After it, the world is the kept run's. *at: where the kept run read from (-1: 0).
 static int kept_vs_whole(const char* body, int* at) {
     world_save(&w_before);
-    api_snap_n = 0;   // (main.c's way to have the prompt read whole)
+    api_snap_n = 0;
+    api_pin_n = 0;
     run_job(body, NULL, 0);
     int whole_ok = !strncmp(wire, "HTTP/1.1 200 OK", 15) && cached_tokens_are(0);
     answer_of(wire, ans_whole, sizeof(ans_whole));
@@ -1588,8 +1611,8 @@ static int kept_vs_whole(const char* body, int* at) {
     run_job(body, NULL, 0);
     answer_of(wire, ans_kept, sizeof(ans_kept));
     kept_read = prompt_len_seen;
-    *at = restores ? restored_at : -1;
-    return whole_ok && !strncmp(wire, "HTTP/1.1 200 OK", 15) && cached_tokens_are(restores ? restored_at : 0) &&
+    *at = restores || pin_loads ? restored_at : -1;
+    return whole_ok && !strncmp(wire, "HTTP/1.1 200 OK", 15) && cached_tokens_are(*at > 0 ? *at : 0) &&
            !strcmp(ans_whole, ans_kept);
 }
 
@@ -1614,6 +1637,35 @@ static void t27_begin(void) {
     snap_room(1);
     engine_reset(&eng);
     api_snap_n = 0, eng.park_n = 0;
+    api_pin_n = 0, eng.pin_n = 0, eng.pin_cap = 0;
+}
+
+static void test27_pin(void) {
+    t27_begin();
+    eng.pin_cap = sizeof(m_pin);
+    char first[4096], second[4096], mismatch[4096], q1[160];
+    snprintf(q1, sizeof(q1), "{\"role\":\"user\",\"content\":\"%0*d\"}", M_RING * 2, 1);
+    pin_body(first, sizeof(first), 600, 's', q1, "," WEATHER_TOOL);
+    pin_body(second, sizeof(second), 600, 's', T27_Q2, "," WEATHER_TOOL);
+    pin_body(mismatch, sizeof(mismatch), 600, 't', T27_Q2, "," WEATHER_TOOL);
+
+    int at;
+    CHECK(kept_vs_whole(first, &at) && at == -1 && pin_saves == 1 && saves == 1);
+    int prefix = eng.pin_n, first_park = eng.park_n;
+    CHECK(prefix == api_sys_end && prefix > 610 && api_pin_n == prefix && first_park > prefix + M_RING);
+    CHECK(kept_vs_whole(first, &at) && at == first_park && pin_loads == 0 && eng.pin_n == prefix);
+
+    CHECK(kept_vs_whole(second, &at) && at == prefix && pin_loads == 1 && pin_saves == 0 && restores == 0);
+    CHECK(kept_read == whole_len - prefix && eng.park_n == api_snap_n && eng.park_n > prefix && eng.pin_n == prefix);
+    m_touch(&eng, (int)eng.park_floor, 1);
+    CHECK(eng.park_n == 0 && eng.pin_n == prefix);
+    CHECK(kept_vs_whole(first, &at) && at == prefix && pin_loads == 1 && saves == 1);
+
+    chat_turn(0);
+    CHECK(eng.pin_n == 0 && api_pin_n == prefix);
+    CHECK(kept_vs_whole(second, &at) && at == -1 && pin_loads == 0 && pin_saves == 1);
+    CHECK(kept_vs_whole(mismatch, &at) && at == -1 && pin_loads == 0 && pin_saves == 1);
+    t27_begin();
 }
 
 // The same request again; then the conversation one turn longer, twice: each read from where the last one's question
@@ -1848,6 +1900,7 @@ int main(int argc, char** argv) {
 #endif
 #endif
 #ifdef GARLIC_27B
+        test27_pin();
         test27_repeat_extend("");
         test27_repeat_extend(",\"temperature\":0.8,\"seed\":7");   // (a seed: the same draws either way)
         test27_repeat_extend(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"temperature\":0.6");

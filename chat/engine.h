@@ -350,8 +350,8 @@ typedef struct {
     uint16_t* row_slot;
     uint32_t* row_extra;          // rows_extra.bin's token ids (ascending)
     uint64_t read_more;           // bytes read after the weights at start-up (the loading bar counts them)
-    // A second saved state for the API (spread, if it fits): the Gated DeltaNet state after the first pin_n
-    // positions, the end of a request's instructions and tools (engine_pin_save / engine_pin_load; api_run.inc)
+    // The API's system prefix: Gated DeltaNet state after pin_n positions, and the windowed rings on the 27B.
+    // In a dedicated buffer (9B with spread, or 27B in Neo mode), separate from the per-turn park.
     uint64_t pin_buf, pin_cap;
     int pin_n, pin_carry;
     // The 27B's dictation on demand (engine_asr27.inc): memory of the engine's block lent to the dictation while the
@@ -433,7 +433,7 @@ int engine_state_copy(Engine* e, uint64_t buf, int save);
 int engine_snap_save(Engine* e, int n);
 int engine_snap_load(Engine* e);
 void engine_snap_drop(Engine* e);
-// A second saved state in a buffer of its own (the 9B with a second block; pin_buf 0: none): after the first n
+// The API system prefix in a buffer of its own (pin_buf 0: none), including windowed rings on 27B: after the first n
 // positions, kept until a position before n is written. 0 = done; -1: no buffer, none saved, or dropped since.
 int engine_pin_save(Engine* e, int n);
 int engine_pin_load(Engine* e);
