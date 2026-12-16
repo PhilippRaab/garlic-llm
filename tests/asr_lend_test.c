@@ -93,6 +93,10 @@ static void spec27_resume(Engine* e, int pos) {
     (void)e;
     head_on_again++, head_from = pos;
 }
+static uint64_t gpu_limit(const Engine* e) {
+    return e->pin_buf ? e->pin_buf - (uint64_t)(uintptr_t)e->mem : e->mem_size;
+}
+void engine_pin_drop(Engine* e) { e->pin_n = 0; }
 
 #include "engine_asr27.inc"
 
@@ -365,9 +369,11 @@ static void scribble(uint64_t (*r)[2], int n) {   // everything the model does n
 static void t_round(int keep, int snap, int park, int head, int nm, int want_k_max) {
     E.kv_high = keep, E.snap_n = snap ? 44 : 0, E.snap_floor = 24576, E.park_n = park ? 44 : 0, E.park_floor = 16384;
     head_there = head, head_off = head_on_again = 0;
+    E.pin_n = 44;
     memcpy(blk1, snap1, blk1_size);
     int r = asr27_load(&E, dir, nm ? ASR_NEMOTRON : ASR_PARAKEET, nm ? 5 : 0);
     CHECK(r == 0 && asr27_busy(&E) == 1 && E.asr.ready && E.a27_head == head && head_off == head);
+    CHECK(E.pin_n == (head ? 0 : 44));
     CHECK(E.a27_n <= want_k_max && E.asr.max_frames == ASR27_FRAMES);
     if (r) {
         printf("  asr27_load: %s\n", E.error);
@@ -403,6 +409,7 @@ static void t_round(int keep, int snap, int park, int head, int nm, int want_k_m
     CHECK(head_on_again == head && (!head || head_from == keep + 3) && !E.a27_head);
     asr27_head_back(&E, keep + 9);
     CHECK(head_on_again == head && (!head || head_from == keep + 3));
+    E.pin_n = 0;
     printf("%-9s conversation at %5d, %s, head %s: %d matrices lent, %d parts; the model whole again\n",
            nm ? "Nemotron" : "Parakeet", keep, snap ? "prompt state" : park ? "parked state" : "no kept state",
            head ? "lent" : "kept", k, parts);

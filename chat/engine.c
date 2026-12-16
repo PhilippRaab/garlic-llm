@@ -179,9 +179,13 @@ int engine_ext_ready(const char* dir) {
     return t27_file_has(w, end);
 }
 
+static uint64_t gpu_limit(const Engine* e) {
+    return e->t27 && e->pin_buf ? e->pin_buf - (uint64_t)(uintptr_t)e->mem : e->mem_size;
+}
+
 static uint64_t gpu_alloc(Engine* e, uint64_t size) {
     uint64_t off = (e->next + 255) & ~255ull;
-    if (off + size > e->mem_size) return 0;
+    if (off + size > gpu_limit(e)) return 0;
     e->next = off + size;
     return (uint64_t)(uintptr_t)(e->mem + off);
 }
@@ -777,6 +781,16 @@ layout:;   // (again from here with 16K when 32K leaves too little)
             e->snap_buf = gpu_alloc(e, need);
             e->snap_cap = e->snap_buf ? need : 0;
             e->snap_floor = 0;   // (nothing else writes there)
+        }
+    }
+    if (e->t27 && e->neo_hw && e->k_copy) {
+        uint64_t need = engine_park_bytes(e), top = e->mem_size & ~255ull;
+        uint64_t reserve = ((uint64_t)eng_tail_mb + 32) << 20;
+        // Keep the MTP head adjacent to the free tail for dictation, and leave park its own place in the KV cache.
+        if (need && top >= e->next + reserve + need) {
+            e->pin_buf = (uint64_t)(uintptr_t)e->mem + top - need;
+            e->pin_cap = need;
+            say("27B: API system prefix buffer %u MiB", (unsigned)(need >> 20));
         }
     }
 
@@ -1487,17 +1501,26 @@ int engine_snap_load(Engine* e) {
 
 void engine_snap_drop(Engine* e) { e->snap_n = 0; }
 
-// The API's second saved state (engine.h pin_*): the state after the first n positions, in a buffer of its own, so
-// nothing but a write before position n drops it (engine_kv_touch). As engine_snap_save / engine_snap_load.
+static int t27_state_copy(Engine* e, uint64_t buf, int save, int carry, uint64_t state) {
+    if (!e->qwen35 || !e->k_copy) return -1;
+    begin(e);
+    state_parts(e, buf, save, carry);
+    t27_park_rings(e, buf + ((state + 255) & ~255ull), save);
+    return submit(e);
+}
+
+// The API's system prefix state is separate from the per-turn park.
 int engine_pin_save(Engine* e, int n) {
     e->pin_n = 0;
-    if (!e->pin_buf || engine_state_size(e) > e->pin_cap || n <= 0) return -1;
+    if (!e->pin_buf || n <= 0) return -1;
+    uint64_t state = engine_state_size(e);
+    if ((e->t27 ? t27_park_bytes(e, state) : state) > e->pin_cap) return -1;
 #ifdef GARLIC_SPEC
     int carry = spec_carry() != 0;
 #else
     int carry = 0;
 #endif
-    if (state_copy(e, e->pin_buf, 1, carry)) return -1;
+    if (e->t27 ? t27_state_copy(e, e->pin_buf, 1, carry, state) : state_copy(e, e->pin_buf, 1, carry)) return -1;
     e->pin_n = n, e->pin_carry = carry;
     return 0;
 }
@@ -1513,7 +1536,7 @@ int engine_pin_load(Engine* e) {
         e->pin_n = 0;
         return -1;
     }
-    if (state_copy(e, e->pin_buf, 0, carry)) {
+    if (e->t27 ? t27_state_copy(e, e->pin_buf, 0, carry, engine_state_size(e)) : state_copy(e, e->pin_buf, 0, carry)) {
         e->pin_n = 0;
         return -1;
     }
@@ -1545,10 +1568,7 @@ int engine_park_save(Engine* e, int n) {
 #endif
     e->park_buf = t27_park_place(e, t27_park_bytes(e, state), &reach);
     e->snap_n = 0;   // (the system prompt's copy is in the same place, the cache's last block)
-    begin(e);
-    state_parts(e, e->park_buf, 1, carry);
-    t27_park_rings(e, e->park_buf + ((state + 255) & ~255ull), 1);
-    if (submit(e)) return -1;
+    if (t27_state_copy(e, e->park_buf, 1, carry, state)) return -1;
     e->park_n = n, e->park_floor = reach, e->park_carry = carry;
     return 0;
 }
@@ -1564,11 +1584,7 @@ int engine_park_load(Engine* e) {
         e->park_n = 0;
         return -1;
     }
-    uint64_t state = engine_state_size(e);
-    begin(e);
-    state_parts(e, e->park_buf, 0, carry);
-    t27_park_rings(e, e->park_buf + ((state + 255) & ~255ull), 0);
-    if (submit(e)) {
+    if (t27_state_copy(e, e->park_buf, 0, carry, engine_state_size(e))) {
         e->park_n = 0;
         return -1;
     }
@@ -1594,7 +1610,7 @@ void engine_kv_touch(Engine* e, int pos0, int n) {
     if (e->snap_n && (pos0 < e->snap_n || (e->snap_floor && pos0 + n > (int)e->snap_floor))) e->snap_n = 0;
     if (e->snap_n && !t27_snap_keeps(e, e->snap_n, pos0, n)) e->snap_n = 0;   // (the 27B's rings: engine_t27.inc)
     if (e->park_n && !t27_park_keeps(e, pos0, n)) e->park_n = 0;
-    if (e->pin_n && pos0 < e->pin_n) e->pin_n = 0;   // (the API's second state: positions before it change)
+    if (e->pin_n && pos0 < e->pin_n) engine_pin_drop(e);   // (non-windowed KV before the pin is not copied)
     // 16K and 32K: positions past lend_ctx are in kv_hi, so S3Gen's weights, if they were kept there after voice mode,
     // are about to be overwritten (voice mode reads them again when it starts)
     if (e->tq_split && pos0 + n > (int)e->lend_ctx && e->s3.loaded) e->s3.loaded = 0;
