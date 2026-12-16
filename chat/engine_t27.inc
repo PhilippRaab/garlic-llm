@@ -219,14 +219,17 @@ static int t27_kernels(Engine* e) {
             for (int i = 0; i < 3; i++) all &= (k[i] = kernel(e, xn[i])) != NULL;
             all &= (k[3] = kernel(e, "tmv_t13_n1_w8_r1_pg_s4")) != NULL;
             all &= (k[4] = kernel(e, "tmv_t13_n1_w4_r1_pg_s4")) != NULL;
-            // (the prompt's batches, 6 and 4 tokens a dispatch: with the _x ones, which take what is left over)
+            // (the prompt's batches: with the _x ones, which take what is left over)
             const GpuKernel* m6 = all && !e->tl4m_off ? kernel(e, "tmv_t13_n6_w16_r1_c2_s4") : NULL;
             const GpuKernel* m4 = m6 ? kernel(e, "tmv_t13_n4_w8_r1_c1_s4") : NULL;
             e->error[0] = 0;
             for (int i = 0; i < 3; i++) e->k_tl4x[i] = all ? k[i] : NULL;
             e->k_tl4pg[0] = all ? k[3] : NULL, e->k_tl4pg[1] = all ? k[4] : NULL;
             e->k_tl4m[0] = m4 ? m6 : NULL, e->k_tl4m[1] = m4;
-            say("27B: the prompt's products %s", m4 ? "6 or 4 tokens a dispatch" :
+            e->k_tl4m8[0] = e->neo && m4 ? kernel_opt(e, "tmv_t13_n8_w8_r1_c1_s4") : NULL;
+            e->k_tl4m8[1] = e->neo && m4 ? kernel_opt(e, "tmv_t13_n8_w8_r2_c1_s4") : NULL;
+            say("27B: the prompt's products %s", e->k_tl4m8[0] || e->k_tl4m8[1] ? "8, 6 or 4 tokens a dispatch" :
+                m4 ? "6 or 4 tokens a dispatch" :
                 e->tl4m_off ? "3 tokens a dispatch (/data/garlic_lotes.txt)" : "3 tokens a dispatch");
         }
         const char* v = T27_TL4_VARIANT;
@@ -283,24 +286,45 @@ static uint64_t t27_signs(Engine* e, uint32_t width) {
     return 0;
 }
 
-// The split of a product (kernels-27b's rule, pc/tern.py tl4_geometry): one part when the rows give at least 36
-// groups, else ceil(36 / groups) parts (at most 8), added by tern_sum.
-static uint32_t t27_split(uint32_t groups) {
-    if (groups >= 36) return 1;
-    uint32_t s = (36 + groups - 1) / groups;
-    return s > 8 ? 8 : s;
+#define T27_BASE_GROUPS 36
+#define T27_NEO_GROUPS 72
+#define T27_MAX_SPLIT 8
+
+// Target two groups per CU, capping the number of parts added by tern_sum.
+static uint32_t t27_split(uint32_t groups, int neo) {
+    uint32_t target = neo ? T27_NEO_GROUPS : T27_BASE_GROUPS;
+    if (groups >= target) return 1;
+    uint32_t s = (target + groups - 1) / groups;
+    return s > T27_MAX_SPLIT ? T27_MAX_SPLIT : s;
 }
 
-// How many tokens of the prompt the next product takes, m left (m >= 2) and g (6 or 4) the most: g while that leaves
-// none or two or more, else 4 or 3, never one alone: the one-token kernels part the sums otherwise (other bits).
+static uint64_t t27_yp27_bytes(const Engine* e) {
+    // The widest Neo kernel covers 1024 rows per group; include DeltaNet's extra output pitch.
+    uint32_t cutoff = e->neo ? T27_NEO_GROUPS * 1024 : T27_BASE_GROUPS * 512;
+    uint32_t ld = 0;
+    for (uint32_t i = 0; i < e->n_tensors; i++) {
+        const Tensor* t = &e->t[i];
+        if (t->fmt < 16 || t->fmt > 20 || t->rows >= cutoff) continue;
+        uint32_t r = t->rows + (e->gdn_n > 10 ? 2 * e->n_vh : 0);
+        if (r > ld) ld = r;
+    }
+    uint32_t nt = e->neo ? (e->k_tl4m8[0] || e->k_tl4m8[1] ? 8 : e->k_tl4m[0] ? 6 : 3) : 3;
+    return (uint64_t)T27_MAX_SPLIT * nt * ld * sizeof(float);
+}
+
+// Take the largest supported group up to g (8, 6 or 4), without leaving a lone token.
 static uint32_t t27_take(uint32_t m, uint32_t g) {
     if (m <= 3) return m;
+    if (g == 8) {
+        if (m == 8 || m >= 10) return 8;
+        g = 6;
+    }
     if (m == g || m >= g + 2) return g;
     return m == 4 || m >= 6 ? 4 : 3;
 }
 
 // The tl4 layout (fmt 16..20): had_q8 turns the n rows of X into int8 per 128 columns, rotation and signs included
-// (mode 0: no norm, no permutation), then tmv for up to 3 tokens a dispatch (the prompt: 6 or 4, see below), rows ldy
+// (mode 0: no norm, no permutation), then tmv for up to 3 tokens a dispatch (the prompt: up to 8), rows ldy
 // floats apart; split products write their parts to yp27 (same row pitch) and tern_sum adds them into Y. The last
 // argument (srow: one float per row for 8-bit scales) is 0 with fp16 scales. With float activations for this tensor
 // (tf32): had_f32 rotates X into
@@ -316,7 +340,8 @@ static void t27_tl4r(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n
     uint64_t w = W(e, idx), bits = 0;
     uint32_t R = rows && rows < t->rows ? rows : t->rows, all_tiles = (t->rows + 63) / 64;
     uint32_t K = t->cols, ntiles = (R + 63) / 64, per = 64 * e->tl4_waves * e->tl4_rpl;   // (ntiles: the grid's)
-    uint32_t groups = (ntiles * 64 + per - 1) / per, split = t27_split(groups);
+    uint32_t groups = (ntiles * 64 + per - 1) / per, base_split = t27_split(groups, 0);
+    int neo = e->neo && n >= 4 && !rows;
     // (8-bit scales: a byte per (tile, block, row), then one float per row of the padded tiles; 4-bit: a nibble,
     // then the rows' largest and the 16 multipliers)
     uint64_t srow = t->fmt == 19 ? w + t->scales + (uint64_t)all_tiles * (K / 128) * 64
@@ -334,25 +359,28 @@ static void t27_tl4r(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n
         if (idx == e->head_idx && e->n_groups)   // (the input of lm_head's rows on the disk, t27_rare)
             dispatch(e, e->k_had, args(e, "pppuuu", X, t27_signs(e, K), e->xr, K, K, K), K / 1024, 256);
     }
-    // The prompt (fmt 20, int8, 4 tokens or more): 6 tokens a dispatch where the split is 1-2, 4 where it is 3-6 (so
-    // split x tokens stays within yp27's 8 x 3 rows), the rest 3 or 2 at a time; the last token alone where 3 at a time
-    // leaves it alone (n % 3 == 1). Every token keeps the bits it had 3 at a time (pc/tern_lotes_ps4.txt).
+    // Base PS4 keeps the original split and grouping. Neo prefill splits by the actual kernel's row groups.
     uint32_t g = 0, nt;
-    if (!f32 && t->fmt == 20 && e->k_tl4x[0] && e->k_tl4m[0] && n >= 4) g = split <= 2 ? 6 : split <= 6 ? 4 : 0;
-    uint32_t paired = g ? n - (n % 3 == 1) : 0;
+    int v8 = e->k_tl4m8[1] && (!e->k_tl4m8[0] || (ntiles + 15) / 16 * T27_MAX_SPLIT >= T27_NEO_GROUPS);
+    if (!f32 && t->fmt == 20 && e->k_tl4x[0] && e->k_tl4m[0] && n >= 4)
+        g = neo && e->k_tl4m8[v8] ? 8 : base_split <= 2 ? 6 : base_split <= 6 ? 4 : 0;
+    // Keep the old lone-token path for remainders, but don't break up a full run of octets.
+    uint32_t paired = g ? n - (n % 3 == 1 && (g != 8 || n % 8)) : 0;
     for (uint32_t t0 = 0; t0 < n; t0 += nt) {
-        uint32_t waves = e->tl4_waves;
+        uint32_t waves = e->tl4_waves, rpl = e->tl4_rpl;
         nt = t0 < paired ? t27_take(paired - t0, g) : n - t0 < 3 ? n - t0 : 3;
         uint64_t y = Y + (uint64_t)t0 * ldy * 4;
         const GpuKernel* k = nt > 3 ? NULL : f32 ? e->k_tl4f[t->fmt - 16][nt - 1] : e->k_tl4[t->fmt - 16][nt - 1];
-        if (!f32 && t->fmt == 20 && e->k_tl4x[0]) {   // (kernels-27b's timings on the PS4, 9ff445e: every one with
-            if (nt == 6) k = e->k_tl4m[0], waves = 16;   // the split of the 8-wave rule, so the parts are the same)
+        if (!f32 && t->fmt == 20 && e->k_tl4x[0]) {
+            if (nt == 8) k = e->k_tl4m8[v8], rpl = v8 ? 2 : 1;
+            else if (nt == 6) k = e->k_tl4m[0], waves = 16;
             else if (nt == 4) k = e->k_tl4m[1];
             else if (nt > 1) k = e->k_tl4x[nt - 1];
-            else if (split >= 3 || (split == 2 && R < 16000)) k = e->k_tl4pg[1], waves = 4;   // (and qkv)
+            else if (base_split >= 3 || (base_split == 2 && R < 16000)) k = e->k_tl4pg[1], waves = 4;   // (and qkv)
             else k = e->k_tl4pg[0];
         }
-        uint32_t per_k = 64 * waves * e->tl4_rpl, groups_k = (ntiles * 64 + per_k - 1) / per_k;
+        uint32_t per_k = 64 * waves * rpl, groups_k = (ntiles * 64 + per_k - 1) / per_k;
+        uint32_t split = neo && nt > 1 ? t27_split(groups_k, 1) : base_split;
         dispatch(e, k,
                  args(e, "ppppppuuuuuup", w, w + t->scales, e->tl4_pat,
                       f32 ? e->xr + (uint64_t)t0 * K * 4 : e->q8 + (uint64_t)t0 * K,

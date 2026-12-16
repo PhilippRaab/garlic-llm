@@ -87,6 +87,7 @@ static void rows_load(Engine* e, ProgressFn progress, void* user);
 static const GpuKernel* kernel_opt(Engine* e, const char* name);
 static int swar8_kernels(Engine* e, int on);
 static int t27_kernels(Engine* e);
+static uint64_t t27_yp27_bytes(const Engine* e);
 static int t27_setup(Engine* e);
 static int t27_fetch_row(Engine* e, uint32_t tok, float* dst);
 static void t27_mm(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc, uint32_t ldy);
@@ -707,15 +708,12 @@ layout:;   // (again from here with 16K when 32K leaves too little)
     }
     if (e->t27) {   // the rotated input of the products: rows of the widest input; probe_check's answer
         uint32_t mc = 0, nr = e->pf ? e->pf_rows : 1, tl4 = 0;
-        for (uint32_t i = 0; i < e->n_tensors; i++)
-            if ((e->t[i].fmt == 9 || (e->t[i].fmt >= 16 && e->t[i].fmt <= 20)) && e->t[i].cols > mc) mc = e->t[i].cols;
-        uint32_t ld = 0;   // (split parts: up to 8 x 3 tokens of the widest output rows a split product writes)
-        for (uint32_t i = 0; i < e->n_tensors; i++)
-            if (e->t[i].fmt >= 16 && e->t[i].fmt <= 20) {
-                tl4 = 1;
-                uint32_t r = e->t[i].rows + (e->gdn_n > 10 ? 2 * e->n_vh : 0);
-                if (e->t[i].rows < 36 * 64 * 8 && r > ld) ld = r;
-            }
+        for (uint32_t i = 0; i < e->n_tensors; i++) {
+            const Tensor* t = &e->t[i];
+            int is_tl4 = t->fmt >= 16 && t->fmt <= 20;
+            tl4 |= is_tl4;
+            if ((t->fmt == 9 || is_tl4) && t->cols > mc) mc = t->cols;
+        }
         e->xr = gpu_alloc(e, (uint64_t)nr * mc * 4);
         e->probe_out = gpu_alloc(e, 256);
         if (tl4) {   // (kernels-27b's int8 activations, patterns and sign bits: engine_t27.inc t27_tl4)
@@ -724,7 +722,7 @@ layout:;   // (again from here with 16K when 32K leaves too little)
             e->qxs = gpu_alloc(e, (uint64_t)nr * mc / 128 * 4);
             e->tl4_pat = gpu_alloc(e, 81 * 4 * 4);
             e->had_bits = gpu_alloc(e, (28672 + 4 * 32) / 8 + 256);
-            e->yp27 = gpu_alloc(e, 8ull * 3 * ld * 4);
+            e->yp27 = gpu_alloc(e, t27_yp27_bytes(e));
         }
     }
     // (spread) the resident embedding rows: the MTP head's draft rows and the extra ones. At 64K the head's table

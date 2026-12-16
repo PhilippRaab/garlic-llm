@@ -184,6 +184,23 @@ static double gumbel_value(uint32_t seed, uint32_t row, float v, float inv_temp)
 int main(int argc, char** argv) {
     const char* dir = argc > 1 ? argv[1] : "build";
     (void)t27_mm, (void)t27_small, (void)t27_setup;   // (the GPU side: only t27_kernels and t27_tl4 run here)
+    {
+        static const uint32_t splits[][3] = {
+            {1, 8, 8}, {5, 8, 8}, {10, 4, 8}, {14, 3, 6}, {17, 3, 5}, {28, 2, 3},
+            {33, 2, 3}, {34, 2, 3}, {36, 1, 2}, {68, 1, 2}, {71, 1, 2}, {72, 1, 1}, {211, 1, 1},
+        };
+        for (size_t i = 0; i < sizeof(splits) / sizeof(splits[0]); i++) {
+            CHECK(t27_split(splits[i][0], 0) == splits[i][1]);
+            CHECK(t27_split(splits[i][0], 1) == splits[i][2]);
+        }
+        static const uint32_t takes[][4] = {
+            {2, 2, 2, 2}, {3, 3, 3, 3}, {4, 4, 4, 4}, {5, 3, 3, 3}, {6, 4, 6, 6},
+            {7, 4, 4, 4}, {8, 4, 6, 8}, {9, 4, 6, 6}, {10, 4, 6, 8}, {64, 4, 6, 8},
+        };
+        for (size_t i = 0; i < sizeof(takes) / sizeof(takes[0]); i++)
+            for (uint32_t g = 4; g <= 8; g += 2) CHECK(t27_take(takes[i][0], g) == takes[i][g / 2 - 1]);
+        printf("TL4 split targets and 4/6/8-token grouping checked\n");
+    }
     // 1. blocks: every byte value decodes to its base-3 digits; a block's values and dot product
     for (int q = 0; q < 256; q++) {
         int T = q * 243 >> 8, ok = 1;
@@ -466,7 +483,7 @@ int main(int argc, char** argv) {
                       {5120, 17408, 61, "4444444444444441"}};
             int bok = 1;
             for (int s = 0; s < (int)(sizeof(bt) / sizeof(bt[0])); s++) {
-                uint32_t R = bt[s].rows, Kc = bt[s].cols, ntl = (R + 63) / 64, split = t27_split((ntl * 64 + 511) / 512);
+                uint32_t R = bt[s].rows, Kc = bt[s].cols, ntl = (R + 63) / 64, split = t27_split((ntl * 64 + 511) / 512, 0);
                 tt[4].rows = R, tt[4].cols = Kc, g.sign_w[0] = Kc;
                 ndisp = 0;
                 t27_tl4(&g, 4, X, Y, bt[s].n, 0, R);
@@ -511,6 +528,59 @@ int main(int argc, char** argv) {
             CHECK(!strcmp(seq3, "33333333332"));
             g.tl4m_off = 0;
             CHECK(t27_kernels(&g) == 0 && g.k_tl4m[0] && g.k_tl4m[1]);
+            const char* n8[] = {"tmv_t13_n8_w8_r1_c1_s4", "tmv_t13_n8_w8_r2_c1_s4"};
+            tt[4].rows = 16512, tt[17].rows = 34816, tt[21].rows = 107712, g.n_vh = 48;
+            CHECK(t27_yp27_bytes(&g) == 24ull * (16512 + 96) * 4);
+            g.neo = 1;
+            CHECK(t27_kernels(&g) == 0 && !g.k_tl4m8[0] && !g.k_tl4m8[1] && !g.error[0]);
+            CHECK(t27_yp27_bytes(&g) == 48ull * (34816 + 96) * 4);
+            ndisp = 0;
+            t27_tl4(&g, 4, X, Y, 64, 0, 16512 + 96);
+            CHECK(!strcmp(dlog[1].k, "tmv_t13_n6_w16_r1_c2_s4") && dlog[1].groups == 85 && dlog[1].v[9] == 5);
+            CHECK(!strcmp(dlog[2].k, "tern_sum"));
+            for (int i = 0; i < 2; i++) g.k[i] = *kernel(&g, n8[i]);
+            g.nk = 2;
+            CHECK(t27_kernels(&g) == 0 && g.k_tl4m8[0] && g.k_tl4m8[1]);
+            CHECK(t27_yp27_bytes(&g) == 64ull * (34816 + 96) * 4);
+            tt[19].rows = 72 * 1024 - 1, tt[20].rows = 72 * 1024;
+            CHECK(t27_yp27_bytes(&g) == 64ull * (72 * 1024 - 1 + 96) * 4);
+            tt[19].rows = tt[20].rows = ROWS;
+            static const struct {
+                uint32_t rows, split, groups, r2;
+            } pro[] = {{5120, 8, 80, 0}, {14336, 6, 84, 1}, {16512, 5, 85, 1},
+                       {34816, 3, 102, 1}, {107712, 1, 106, 1}};
+            for (size_t i = 0; i < sizeof(pro) / sizeof(pro[0]); i++) {
+                uint32_t R = pro[i].rows, pitch = R + 96, split = pro[i].split;
+                tt[4].rows = R;
+                ndisp = 0;
+                t27_tl4(&g, 4, X, Y, 64, 1, pitch);
+                CHECK(ndisp == (split > 1 ? 17 : 9));
+                for (uint32_t t = 0; t < 8; t++) {
+                    int d = 1 + t * (split > 1 ? 2 : 1);
+                    uint64_t y = Y + (uint64_t)t * 8 * pitch * 4;
+                    CHECK(!strcmp(dlog[d].k, n8[pro[i].r2]) && dlog[d].groups == pro[i].groups &&
+                          dlog[d].v[3] == g.q8 + (uint64_t)t * 8 * 5120 &&
+                          dlog[d].v[5] == (split > 1 ? g.yp27 : y) &&
+                          dlog[d].v[9] == split && dlog[d].v[10] == pitch && dlog[d].v[11] == 1);
+                    if (split > 1) {
+                        CHECK((uint64_t)8 * split * pitch * 4 <= t27_yp27_bytes(&g));
+                        CHECK(!strcmp(dlog[d + 1].k, "tern_sum") && dlog[d + 1].v[1] == y &&
+                              dlog[d + 1].v[3] == 8 && dlog[d + 1].v[4] == split &&
+                              dlog[d + 1].v[5] == pitch && dlog[d + 1].v[6] == 1);
+                    }
+                }
+            }
+            tt[4].rows = 34816;
+            ndisp = 0;
+            t27_mm(&g, 4, X, Y, 1, 0, 34816);
+            CHECK(ndisp == 2 && !strcmp(dlog[1].k, "tmv_t13_n1_w8_r1_pg_s4") &&
+                  dlog[1].groups == 68 && dlog[1].v[9] == 1);
+            g.tl4m_off = 1;
+            CHECK(t27_kernels(&g) == 0 && !g.k_tl4m8[0] && !g.k_tl4m8[1]);
+            g.tl4m_off = g.neo = 0;
+            CHECK(t27_kernels(&g) == 0 && !g.k_tl4m8[0] && !g.k_tl4m8[1]);
+            tt[17].rows = tt[21].rows = ROWS;
+            printf("Neo n8 dispatch, fallback, scratch bounds and unchanged decode checked\n");
             tt[4].rows = ROWS, tt[4].cols = K, g.sign_w[0] = K;
             printf("tl4 variants: one token _pg (split 1-2) or w4_pg (split 4 and qkv), 2-3 tokens _x, checked\n");
             printf("the prompt's batches: 6 a dispatch (split 1-2) or 4 (split 3-6), the rest 3 / 2, the lone token "

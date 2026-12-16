@@ -6,6 +6,7 @@ Run: python export_kernels_27b.py [--out=DIR] [--blocks=4]
 --blocks=4: the same set with the attention laid out for 4 cache blocks (32K positions; TQ_BLOCKS in q27.cl), written
 as kernels32.bin: the engine loads it instead of kernels.bin when a second block of GPU memory makes room for 32K
 (chat/engine.c load_kernels).
+Both exports include q27.cl's optional Neo 8-token ternary products.
 """
 import sys
 from pathlib import Path
