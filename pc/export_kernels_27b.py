@@ -19,6 +19,7 @@ if __name__ == "__main__":
     out = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--out=")), None)
     export_chat.OUT = Path(out) if out else HERE.parent / "chat" / "assets_27b"
     export_chat.OUT.mkdir(parents=True, exist_ok=True)
+    export_chat.CLANG = export_chat.CLANG + ["-DDELTA_SPLIT_ROWS"]
     blocks = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--blocks=")), "2")
     if blocks == "4":   # (kernels.bin stays as it is: made in a folder of its own, kept as kernels32.bin)
         import tempfile

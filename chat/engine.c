@@ -390,6 +390,11 @@ static int load_kernels(Engine* e, const char* dir) {
             if (!strcmp(e->k[i].name, pf_names[j])) *pf_k[j] = &e->k[i];
         if (!*pf_k[j]) e->pf = 0;
     }
+    if (e->pf && e->neo) {
+        e->k_deltar_split = kernel_opt(e, e->state8 ? "delta_rows_q8_split" :
+                                         e->state16 ? "delta_rows_h_split" : "delta_rows_split");
+        e->k_deltar_norm = kernel_opt(e, "delta_rows_norm");
+    }
     {   // /data/garlic_pf.txt = 0: the prompt token by token again, without rebuilding (the 16K context stays)
         size_t fs;
         char* sw = (char*)read_file("/data/garlic_pf.txt", &fs);
@@ -1265,10 +1270,16 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
             }
             dispatch(e, e->k_convr, args(e, "pppuuu", e->pf_a, W(e, b + 3), kc, (uint32_t)e->conv_n, ld, n),
                      (uint32_t)(e->conv_n + 255) / 256, 256);
-            dispatch(e, e->state8 ? e->k_deltar_q8 : e->state16 ? e->k_deltar_h : e->k_deltar,
+            int split = e->k_deltar_split && e->k_deltar_norm;
+            const GpuKernel* delta = e->state8 ? e->k_deltar_q8 : e->state16 ? e->k_deltar_h : e->k_deltar;
+            dispatch(e, split ? e->k_deltar_split : delta,
                      args(e, "ppppppuufuu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->pf_h, e->n_kh,
                           e->n_vh, (double)e->eps, ld, n),
-                     e->n_vh, 256);
+                     split ? 2 * e->n_vh : e->n_vh, split ? 128 : 256);
+            if (split)
+                dispatch(e, e->k_deltar_norm,
+                         args(e, "pppuufu", e->pf_a, W(e, b + 6), e->pf_h, e->n_kh, e->n_vh, (double)e->eps, ld),
+                         n * e->n_vh, 128);
             mmr(e, b + 7, e->pf_h, e->pf_x, n, 1);
         } else {       // full attention: q | k | v | gate for all, then norms + RoPE + cache and attention per token
             uint32_t ld = e->t[b + 4].rows, nq = e->n_heads * e->head_dim, G = e->n_heads + 2 * e->n_kv, n_att = n;
