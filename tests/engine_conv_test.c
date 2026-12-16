@@ -30,9 +30,14 @@ static int checks, fails;
     } while (0)
 
 static uint64_t state_size = 5000;
+static uint64_t park_size;
 uint64_t engine_state_size(const Engine* e) {
     (void)e;
     return state_size;
+}
+uint64_t engine_park_bytes(const Engine* e) {
+    (void)e;
+    return park_size;
 }
 #include "engine_conv.inc"
 
@@ -43,41 +48,58 @@ uint64_t engine_state_size(const Engine* e) {
 #define BLOCKS 2
 static Engine e;
 static char weights[129];   // (a weights file of this test's own)
-static uint64_t kc[8], vc[8];
+static uint64_t kc[16], vc[16];
 static uint8_t *mem, *seen;
-static uint64_t kbk, kbv, S, mem_size;
+static uint64_t kbk, kbv, S, mem_size, ring_bytes, v_codes;
 
-static void lay_out(void) {   // (as engine_init)
+static void lay_out_model(int t27) {   // (as engine_init)
     memset(&e, 0, sizeof(e));
     e.qwen35 = 1, e.tq = 1, e.kv_kbits = 4, e.kv_vbits = 4;
     e.n_layers = 8, e.n_kv = N_KV, e.head_dim = HD, e.max_seq = BLOCKS * 8192;
     e.full_mask = 1u << 1 | 1u << 4 | 1u << 7;
+    if (t27) {
+        e.t27 = 1, e.kv_kbits = 3, e.kv_vbits = 3, e.head_dim = 256;
+        e.n_layers = 16, e.win = 64, e.win_ring = 128, e.win_layers = 0x7f04;
+        e.full_mask |= e.win_layers;
+    }
     e.kc = kc, e.vc = vc;
     snprintf(e.weights_path, sizeof(e.weights_path), "%s", weights);
     kbk = (uint64_t)e.n_kv * 8192 * (e.head_dim * e.kv_kbits / 8 + 4);
     kbv = (uint64_t)e.n_kv * 8192 * (e.head_dim * e.kv_vbits / 8 + 4);
     S = (N_FULL * (kbk + kbv) + 255) & ~255ull;
-    mem_size = BLOCKS * S;
-    if (!mem) mem = malloc(mem_size), seen = malloc(mem_size);
+    v_codes = t27 ? N_KV * 96 : N_KV * (HD / 2);
+    ring_bytes = t27 ? 2 * 128 * (96 + 4) * N_KV : 0;
+    park_size = ((state_size + 255) & ~255ull) + 8 * ring_bytes;
+    uint64_t bytes = BLOCKS * S + 8 * ring_bytes;
+    if (bytes != mem_size) {
+        free(mem), free(seen);
+        mem_size = bytes, mem = malloc(mem_size), seen = malloc(mem_size);
+    }
     e.tq_split = S;
-    for (uint32_t i = 0, j = 0; i < e.n_layers; i++)
-        if (e.full_mask >> i & 1) {
+    for (uint32_t i = 0, j = 0, w = 0; i < e.n_layers; i++)
+        if (e.win_layers >> i & 1) {
+            kc[i] = (uint64_t)(uintptr_t)mem + BLOCKS * S + w * ring_bytes;
+            vc[i] = kc[i] + ring_bytes / 2;
+            w++;
+        } else if (e.full_mask >> i & 1) {
             kc[i] = (uint64_t)(uintptr_t)mem + j * (kbk + kbv);
             vc[i] = kc[i] + kbk;
             j++;
         }
 }
+static void lay_out(void) { lay_out_model(0); }
 
 // The position a byte of the cache belongs to, from its offset (shaders/attn_tq.h's layout read the other way round);
 // -1: padding at the end of a block
 static int pos_of(uint64_t off) {
+    if (off >= BLOCKS * S) return -1;   // (the rings)
     uint64_t b = off / S, o = off % S;
     if (o >= N_FULL * (kbk + kbv)) return -1;
     o %= kbk + kbv;
     uint64_t p;
     if (o < kbk) p = o / 4 % 8192;   // (k: rows of 8192 words, then rows of 8192 scales)
-    else if (o - kbk < 8192ull * N_KV * (HD / 2)) p = (o - kbk) / (N_KV * (HD / 2));   // (v: the codes by position)
-    else p = (o - kbk - 8192ull * N_KV * (HD / 2)) / (N_KV * 4);                       // (then its scales)
+    else if (o - kbk < 8192 * v_codes) p = (o - kbk) / v_codes;   // (v: the codes by position)
+    else p = (o - kbk - 8192 * v_codes) / (N_KV * 4);            // (then its scales)
     return (int)(b * 8192 + p);
 }
 
@@ -85,9 +107,9 @@ static uint64_t run_bytes;
 static int bad_run;
 static int mark(void* io, void* addr, uint64_t bytes) {
     (void)io;
-    uint8_t* a = addr;
-    if (a < mem || a + bytes > mem + mem_size) return bad_run = 1;
-    for (uint64_t i = 0; i < bytes; i++) seen[(uint64_t)(a - mem) + i]++;
+    uintptr_t off = (uintptr_t)addr - (uintptr_t)mem;
+    if (off > mem_size || bytes > mem_size - off) return bad_run = 1;
+    for (uint64_t i = 0; i < bytes; i++) seen[off + i]++;
     run_bytes += bytes;
     return 0;
 }
@@ -129,19 +151,19 @@ static void test_runs(void) {
     CHECK(engine_conv_runs(&e, 16000, 385, mark, NULL) == -1);   // past the context
 }
 
-static void test_files(const char* dir) {
+static void test_files(const char* dir, int t27) {
     char prefix[400];
     snprintf(prefix, sizeof(prefix), "%s/engine_conv_test_", dir);
-    lay_out();
+    lay_out_model(t27);
     ConvSig sig;
     engine_conv_sig(&e, "1.21", &sig);
     Conv cv;
     conv_open(&cv, prefix, 2, 64ull << 20, 0, &sig);
     for (int s = 0; s < CONV_SLOTS_MAX; s++) conv_drop(&cv, s);
     static uint32_t ids[16384];
-    static uint8_t state[5000], back[5000];
+    uint8_t *state = malloc(sig.state_bytes), *back = malloc(sig.state_bytes);
     for (uint32_t i = 0; i < 16384; i++) ids[i] = mix(9, i) % 60000;
-    for (int i = 0; i < 5000; i++) state[i] = (uint8_t)(mix(11, (uint32_t)i) >> 5);
+    for (uint32_t i = 0; i < sig.state_bytes; i++) state[i] = (uint8_t)(mix(11, i) >> 5);
     const uint32_t first = 9000, more = 12345;   // (past the first block; then a turn more)
     uint8_t* want = malloc(mem_size);
     fill(1);
@@ -151,10 +173,10 @@ static void test_files(const char* dir) {
         uint32_t n = turn ? more : first, at;
         if (turn) CHECK(conv_save(&cv, ids, more, state, engine_conv_runs, &e) == 0);   // (only positions 9000..)
         memset(mem, 0xEE, mem_size);
-        memset(back, 0, sizeof(back));
+        memset(back, 0, sig.state_bytes);
         CHECK(conv_find(&cv, ids, 16000, 16000, &at) == 0 && at == n);
         CHECK(conv_load(&cv, 0, back, engine_conv_runs, &e) == 0);
-        CHECK(!memcmp(back, state, sizeof(state)));
+        CHECK(!memcmp(back, state, sig.state_bytes));
         uint64_t wrong = 0;
         for (uint64_t off = 0; off < mem_size; off++) {
             int p = pos_of(off);
@@ -164,6 +186,7 @@ static void test_files(const char* dir) {
         memcpy(mem, want, mem_size);
     }
     free(want);
+    free(state), free(back);
     // the app starts again with another model: nothing of the old one is read
     e.idx_hash ^= 0x10;
     engine_conv_sig(&e, "1.21", &sig);
@@ -177,13 +200,13 @@ static void test_files(const char* dir) {
 
 static void test_not_kept(void) {
     lay_out();
-    e.t27 = 1;
+    e.kv_kbits = 2;
     CHECK(engine_conv_pos_bytes(&e) == 0 && engine_conv_runs(&e, 0, 10, mark, NULL) == -1);
     lay_out();
     e.kv_kbits = 3, e.kv_vbits = 3;
     CHECK(engine_conv_pos_bytes(&e) == 0);
     lay_out();
-    e.win_layers = 1u << 4;
+    e.win_layers = e.full_mask;
     CHECK(engine_conv_pos_bytes(&e) == 0);
     lay_out();
     e.tq = 0;
@@ -196,6 +219,8 @@ static void test_not_kept(void) {
     CHECK(engine_conv_pos_bytes(&e) == 0);
     e.max_seq = 8192;   // (the 8K context: one block)
     CHECK(engine_conv_pos_bytes(&e) == N_FULL * N_KV * (HD + 8));
+    e.kv_vbits = 5;
+    CHECK(engine_conv_pos_bytes(&e) == 0);
 }
 
 static void test_sig(void) {
@@ -226,6 +251,42 @@ static void test_sig(void) {
     e.state16 = 0;
     engine_conv_sig(&e, "1.21", &b);
     CHECK(!memcmp(&a, &b, sizeof(a)));
+}
+
+static void test_27b(void) {
+    lay_out_model(1);
+    CHECK(engine_conv_pos_bytes(&e) == N_FULL * N_KV * (96 + 4 + 96 + 4));
+    range(0, 0);
+    range(0, 1);
+    range(8191, 2);
+    range(0, 16384);
+
+    ConvSig a, b;
+    engine_conv_sig(&e, "1.21", &a);
+    CHECK(a.state_bytes == 5120 + 8 * 51200 && a.zero);
+    e.kv_kbits = 4;
+    engine_conv_sig(&e, "1.21", &b);
+    CHECK(b.kv_kbits != a.kv_kbits);
+    e.kv_kbits = 3, e.kv_vbits = 4;
+    engine_conv_sig(&e, "1.21", &b);
+    CHECK(b.kv_vbits != a.kv_vbits);
+    e.kv_vbits = 3, e.win++;
+    engine_conv_sig(&e, "1.21", &b);
+    CHECK(b.zero != a.zero);
+    e.win--, e.win_ring++;
+    engine_conv_sig(&e, "1.21", &b);
+    CHECK(b.zero != a.zero);
+    e.win_ring--, e.win_layers ^= (1ull << 1) | (1ull << 2);
+    engine_conv_sig(&e, "1.21", &b);
+    CHECK(a.per_pos == b.per_pos && a.state_bytes == b.state_bytes && b.zero != a.zero);
+    e.win_layers ^= (1ull << 1) | (1ull << 2);
+    park_size += 256;
+    engine_conv_sig(&e, "1.21", &b);
+    CHECK(b.state_bytes == a.state_bytes + 256);
+    park_size -= 256;
+    e.t27 = 0;
+    engine_conv_sig(&e, "1.21", &b);
+    CHECK(b.state_bytes == state_size && b.zero != a.zero);
 }
 
 // A weights file of `size` bytes, each one a function of its place and of `seed`; then byte `flip` (if any) changed
@@ -298,9 +359,11 @@ int main(int argc, char** argv) {
     snprintf(weights, sizeof(weights), "%s/engine_conv_test_weights.bin", argc > 1 ? argv[1] : ".");
     test_weights();
     test_runs();
-    test_files(argc > 1 ? argv[1] : ".");
+    test_files(argc > 1 ? argv[1] : ".", 0);
     test_not_kept();
     test_sig();
+    test_27b();
+    test_files(argc > 1 ? argv[1] : ".", 1);
     remove(weights);
     free(mem), free(seen);
     printf("%d checks, %d failed\n", checks, fails);

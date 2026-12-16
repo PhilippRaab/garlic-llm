@@ -2,35 +2,38 @@
 // too): which memory holds the attention cache of a range of positions, and what names the model and the cache a
 // kept conversation was made with.
 //
-// Only the 4-bit TurboQuant cache in blocks of 8192 positions (the 9B's; shaders/attn_tq.h). Per full layer and
-// block, as engine_init lays it out:
-//   k   words  [n_kv][head_dim / 8][8192] uint   one row of 8192 positions per kv head and word
+// The 3- and 4-bit TurboQuant cache in blocks of 8192 positions (shaders/attn_tq.h, shaders/attn_long.h).
+// Per non-windowed full layer and block, as engine_init lays it out:
+//   k   words  [n_kv][head_dim * kbits / 32][8192] uint   one row of 8192 positions per kv head and word
 //       scales [n_kv][8192] float                one row per kv head, right after the words
-//   v   codes  [8192][n_kv][head_dim / 2] bytes  by position
+//   v   codes  [8192][n_kv][head_dim * vbits / 8] bytes  by position
 //       scales [8192][n_kv] float                by position, right after the codes
 // The block of positions 8192 b.. is b * tq_split bytes further. A range of positions is therefore, per layer,
-// n_kv * (head_dim / 8 + 1) short runs of k and two runs of v: head_dim + 8 bytes per position and kv head.
-// The 27B's cache (3 bits, windowed layers with rings of their own) is not handled here: 0 bytes per position says so.
+// n_kv * (head_dim * kbits / 32 + 1) short runs of k and two runs of v. Windowed layers' rings are part of the park.
 #include <fcntl.h>
 #include <unistd.h>
 
 uint32_t engine_conv_pos_bytes(const Engine* e) {
-    if (!e->qwen35 || !e->tq || e->t27 || e->win_layers || e->kv_kbits != 4 || e->kv_vbits != 4 || e->head_dim % 8)
+    if (!e->qwen35 || !e->tq || (e->kv_kbits != 3 && e->kv_kbits != 4) || (e->kv_vbits != 3 && e->kv_vbits != 4) ||
+        e->head_dim * e->kv_kbits % 32 || e->head_dim * e->kv_vbits % 8)
         return 0;
     if (e->max_seq > 8192 && !e->tq_split) return 0;
     uint32_t n_full = 0;
-    for (uint32_t i = 0; i < e->n_layers; i++) n_full += e->full_mask >> i & 1;
-    return n_full * e->n_kv * (e->head_dim + 8);
+    uint64_t full = e->full_mask & ~e->win_layers;
+    for (uint32_t i = 0; i < e->n_layers; i++) n_full += full >> i & 1;
+    return n_full * e->n_kv * (e->head_dim * (e->kv_kbits + e->kv_vbits) / 8 + 8);
 }
 
 int engine_conv_runs(void* engine, uint32_t pos0, uint32_t n, ConvRunFn run, void* io) {
     const Engine* e = engine;
     if (!engine_conv_pos_bytes(e) || (uint64_t)pos0 + n > e->max_seq) return -1;
-    const uint64_t rows = (uint64_t)e->n_kv * (e->head_dim / 8 + 1), vrow = (uint64_t)e->n_kv * (e->head_dim / 2);
+    const uint64_t rows = (uint64_t)e->n_kv * (e->head_dim * e->kv_kbits / 32 + 1);
+    const uint64_t vrow = (uint64_t)e->n_kv * (e->head_dim * e->kv_vbits / 8);
+    const uint64_t full = e->full_mask & ~e->win_layers;
     while (n) {
         uint32_t b = pos0 / 8192, p = pos0 % 8192, k = 8192 - p < n ? 8192 - p : n;
         for (uint32_t i = 0; i < e->n_layers; i++) {
-            if (!(e->full_mask >> i & 1)) continue;
+            if (!(full >> i & 1)) continue;
             uint8_t* kc = (uint8_t*)(uintptr_t)(e->kc[i] + (uint64_t)b * e->tq_split);
             uint8_t* vc = (uint8_t*)(uintptr_t)(e->vc[i] + (uint64_t)b * e->tq_split);
             for (uint64_t r = 0; r < rows; r++)
@@ -86,20 +89,28 @@ static uint64_t engine_conv_weights_hash(const char* path, int* ok) {
 }
 
 // What a conversation kept now is made with: the model (model.idx's size and hash; the weights file's size and hash
-// of pieces and of its path), the cache's shape, the size of the recurrent layers' state as it is copied now (with
-// the MTP head's carry or without), and the app's version. conv_disk.c compares it whole. With weights that cannot be
-// read to tell them from others, per_pos is 0: nothing is kept or read back. The weights file's time stays 0: the
+// of pieces and of its path), the cache's shape, the size of the state as it is copied now (with the MTP head's
+// carry or without, and the rings on 27B), and the app's version. conv_disk.c compares it whole. With weights that
+// cannot be read to tell them from others, per_pos is 0: nothing is kept or read back. The weights file's time stays 0: the
 // console's stat() does not give it (its struct is laid out otherwise than the toolchain's headers say).
 void engine_conv_sig(const Engine* e, const char* app, ConvSig* sig) {
     int ok;
     memset(sig, 0, sizeof(*sig));
     sig->format = CONV_FORMAT;
     sig->per_pos = engine_conv_pos_bytes(e);
-    sig->state_bytes = (uint32_t)engine_state_size(e);
+    sig->state_bytes = (uint32_t)(e->t27 ? engine_park_bytes(e) : engine_state_size(e));
     sig->idx_bytes = e->idx_bytes, sig->idx_hash = e->idx_hash;
     sig->kv_kbits = e->kv_kbits, sig->kv_vbits = e->kv_vbits, sig->n_kv = e->n_kv, sig->head_dim = e->head_dim;
     sig->n_layers = e->n_layers, sig->block = 8192, sig->state_mode = e->state8 ? 8 : e->state16 ? 16 : 32;
     sig->full_mask = e->full_mask;
+    if (e->t27 || e->win || e->win_ring || e->win_layers) {
+        uint32_t h = 2166136261u;
+        const uint32_t layout[] = {e->t27 != 0, e->win, e->win_ring, (uint32_t)e->win_layers,
+                                   (uint32_t)(e->win_layers >> 32)};
+        for (unsigned i = 0; i < sizeof(layout) / sizeof(*layout); i++)
+            for (unsigned j = 0; j < 4; j++) h = (h ^ (uint8_t)(layout[i] >> (8 * j))) * 16777619u;
+        sig->zero = h ? h : 1;
+    }
     sig->weights_bytes = e->weights_size;
     sig->weights_hash = engine_conv_weights_hash(e->weights_path, &ok);
     if (!ok) sig->per_pos = 0;

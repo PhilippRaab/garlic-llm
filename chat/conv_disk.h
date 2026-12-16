@@ -35,7 +35,7 @@
 typedef struct {
     uint32_t format;        // CONV_FORMAT
     uint32_t per_pos;       // bytes of attention cache per position
-    uint32_t state_bytes;   // the recurrent layers' state
+    uint32_t state_bytes;   // the recurrent layers' state and any windowed rings
     uint32_t idx_bytes;     // model.idx: its size and a hash of its bytes
     uint32_t kv_kbits, kv_vbits, n_kv, head_dim, n_layers, block, state_mode, zero;
     uint64_t idx_hash;

@@ -456,6 +456,9 @@ int engine_park_room(const Engine* e, int n, uint32_t* reach);
 uint64_t engine_park_bytes(const Engine* e);
 int engine_park_save(Engine* e, int n);
 int engine_park_load(Engine* e);
+// Reserve the park for a disk read, then restore the packed state after the read succeeds.
+uint64_t engine_park_buf(Engine* e, int n);
+int engine_park_restore(Engine* e, int n);
 // Positions [pos0, pos0 + n) of the cache are about to be written (engine_run, the MTP head's verification): drops
 // the saved and the parked states if they overwrite them, and S3Gen's weights kept in kv_hi if they reach it
 void engine_kv_touch(Engine* e, int pos0, int n);

@@ -8,8 +8,8 @@
 // (engine_park_save), and a mock model with a state of its own answers (test27_*): every request is run twice from the
 // same point, from the kept state and reading the whole prompt, and the two answers must be the same.
 // The 9B's second kept state (the engine's pin, with a second block of GPU memory) has a mock model too (test_pin).
-// The 9B's conversation on the disk (chat/conv_disk.c, included here with its real files, in the folder given as the
-// first argument, or build): test_conv.
+// The conversation on the disk (chat/conv_disk.c, included here with its real files, in the folder given as the
+// first argument, or build): test_conv and test27_conv.
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,8 +37,10 @@ typedef struct {
 #ifdef GARLIC_27B
     int packs, pack_cur;          // (no lm_head slot: engine_lm_pack is never called)
     int park_n;                   // the parked state (engine.h park_*)
+    uint64_t park_buf;
     uint32_t park_floor;
     uint32_t park_reach;          // the test's: the park's floor, 0 = no place for it
+    int a27_state, a27_head;
 #endif
     uint64_t pin_cap;             // the second kept state's place (engine.h pin_*; 0: none, as without a second block)
     int pin_n;
@@ -94,35 +96,7 @@ static int engine_state_copy(MockEngine* e, uint64_t buf, int save) {
     }
     return 0;
 }
-// ---- the conversation on the disk: the real files, the mock model's cache and state --------------------------------
-#include "../chat/conv_disk.c"
-static char conv_prefix[400] = "build/api_run_test_conv";
-#define API_CONV_PREFIX conv_prefix
-static int conv_on, conv_loads;        // the mock's cache is one that is kept; caches read back from the disk
-static uint32_t m_model = 1;           // (another model: another name in the files)
-static uint64_t m_weights = 5;         // (the hash of the weights file's pieces; 0: the file cannot be read)
-static const char* m_app = "1.21";
 static uint32_t m_ws[1024];            // the dictation's work memory, when the test gives it one
-static const char* app_version(void) { return m_app; }
-static uint32_t engine_conv_pos_bytes(const MockEngine* e) {
-    (void)e;
-    return conv_on ? 4 : 0;
-}
-static int engine_conv_runs(void* e, uint32_t pos0, uint32_t n, ConvRunFn run, void* io) {
-    (void)e;
-    return pos0 + n > 65536 ? -1 : run(io, &m_kv[pos0], 4ull * n);
-}
-static void engine_conv_sig(const MockEngine* e, const char* app, ConvSig* sig) {
-    memset(sig, 0, sizeof(*sig));
-    sig->format = CONV_FORMAT, sig->per_pos = 4, sig->state_bytes = (uint32_t)engine_state_size(e);
-    sig->idx_hash = m_model, sig->weights_hash = m_weights;
-    if (!m_weights) sig->per_pos = 0;
-    snprintf(sig->app, sizeof(sig->app), "%s", app);
-}
-static void engine_conv_loaded(MockEngine* e, int n) {
-    m_touch(e, 0, n);
-    conv_loads++;
-}
 static int engine_pin_save(MockEngine* e, int n) {
     e->pin_n = 0;
     if (!e->pin_cap || n <= 0) return -1;
@@ -184,12 +158,21 @@ static void m_touch(MockEngine* e, int pos0, int n) {   // (engine_kv_touch)
     if (e->park_reach && pos0 + n > (int)e->park_reach) m_park.state ^= 0x5bd1e995u;   // (the cache wrote there)
 }
 static int engine_park_room(const MockEngine* e, int n, uint32_t* reach) {
-    if (reach) *reach = e->park_reach;
-    return e->park_reach && n > 0 && n <= (int)e->park_reach;
+    uint32_t floor = e->a27_state || e->a27_head ? 0 : e->park_reach;
+    if (reach) *reach = floor;
+    return n > 0 && n <= (int)floor;
+}
+static uint64_t engine_park_bytes(const MockEngine* e) {
+    (void)e;
+    return sizeof(m_park);
+}
+static uint64_t engine_park_buf(MockEngine* e, int n) {
+    e->park_n = 0;
+    e->park_buf = engine_park_room(e, n, &e->park_floor) ? (uint64_t)(uintptr_t)&m_park : 0;
+    return e->park_buf;
 }
 static int engine_park_save(MockEngine* e, int n) {
-    e->park_n = 0;
-    if (!engine_park_room(e, n, NULL)) return -1;
+    if (!engine_park_buf(e, n)) return -1;
     m_park.state = m_state;
     memcpy(m_park.ring, m_ring, sizeof(m_ring));
     e->park_n = n, e->park_floor = e->park_reach;
@@ -197,7 +180,7 @@ static int engine_park_save(MockEngine* e, int n) {
     return 0;
 }
 static int engine_park_load(MockEngine* e) {
-    if (!e->park_n) return -1;
+    if (!e->park_n || !e->park_buf) return -1;
     m_state = m_park.state;
     if (!park_rings_off) memcpy(m_ring, m_park.ring, sizeof(m_ring));
     restores++, restored_at = -2;
@@ -219,7 +202,51 @@ static int engine_pin_load(MockEngine* e) {
     return 0;
 }
 static void engine_pin_drop(MockEngine* e) { e->pin_n = 0; }
+static int engine_park_restore(MockEngine* e, int n) {
+    if (e->park_buf != (uint64_t)(uintptr_t)&m_park || !engine_park_room(e, n, &e->park_floor)) return -1;
+    e->park_n = n;
+    return engine_park_load(e);
+}
 #endif
+
+// ---- the conversation on the disk: the real files, the mock model's cache and state --------------------------------
+#include "../chat/conv_disk.c"
+#ifdef GARLIC_27B
+#define TEST_CONV_NAME "api_run27_test_conv"
+#else
+#define TEST_CONV_NAME "api_run_test_conv"
+#endif
+static char conv_prefix[400] = "build/" TEST_CONV_NAME;
+#define API_CONV_PREFIX conv_prefix
+static int conv_on, conv_loads;        // the mock's cache is one that is kept; caches read back from the disk
+static uint32_t m_model = 1;           // (another model: another name in the files)
+static uint64_t m_weights = 5;         // (the hash of the weights file's pieces; 0: the file cannot be read)
+static const char* m_app = "1.21";
+static const char* app_version(void) { return m_app; }
+static uint32_t engine_conv_pos_bytes(const MockEngine* e) {
+    (void)e;
+    return conv_on ? 4 : 0;
+}
+static int engine_conv_runs(void* e, uint32_t pos0, uint32_t n, ConvRunFn run, void* io) {
+    (void)e;
+    return (uint64_t)pos0 + n > sizeof(m_kv) / sizeof(*m_kv) ? -1 : run(io, &m_kv[pos0], 4ull * n);
+}
+static void engine_conv_sig(const MockEngine* e, const char* app, ConvSig* sig) {
+    memset(sig, 0, sizeof(*sig));
+    sig->format = CONV_FORMAT, sig->per_pos = 4;
+#ifdef GARLIC_27B
+    sig->state_bytes = (uint32_t)engine_park_bytes(e);
+#else
+    sig->state_bytes = (uint32_t)engine_state_size(e);
+#endif
+    sig->idx_hash = m_model, sig->weights_hash = m_weights;
+    if (!m_weights) sig->per_pos = 0;
+    snprintf(sig->app, sizeof(sig->app), "%s", app);
+}
+static void engine_conv_loaded(MockEngine* e, int n) {
+    m_touch(e, 0, n);
+    conv_loads++;
+}
 typedef struct {
     int dummy;
 } Tokenizer;
@@ -1176,6 +1203,27 @@ static const char* pin_body(char* b, size_t cap, int sys_len, char fill, const c
     return b;
 }
 
+static void conv_remove_files(void) {
+    char path[512];
+    for (int s = 0; s < CONV_SLOTS_MAX; s++) {
+        snprintf(path, sizeof(path), "%s%d.pt", conv_prefix, s), remove(path);
+        snprintf(path, sizeof(path), "%s%d.kv", conv_prefix, s), remove(path);
+        snprintf(path, sizeof(path), "%s%d.pt.tmp", conv_prefix, s), remove(path);
+    }
+    snprintf(path, sizeof(path), "%s.use", conv_prefix), remove(path);
+    api_conv_state = 0, api_conv_n = 0;
+}
+
+static long conv_file(int slot, const char* ext) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s%d.%s", conv_prefix, slot, ext);
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fclose(f);
+    return n;
+}
 #ifndef GARLIC_27B
 // ---- the 9B: the second kept state, where the instructions end (the engine's pin) ---------------------------------
 // The reply's text of the last answer
@@ -1314,14 +1362,7 @@ static void test_pin(void) {
 
 // ---- the 9B: the conversation on the disk ---------------------------------------------------------------------------
 static void conv_wipe(void) {   // no file, nothing in memory, the store not opened yet
-    char path[512];
-    for (int s = 0; s < CONV_SLOTS_MAX; s++) {
-        snprintf(path, sizeof(path), "%s%d.pt", conv_prefix, s), remove(path);
-        snprintf(path, sizeof(path), "%s%d.kv", conv_prefix, s), remove(path);
-        snprintf(path, sizeof(path), "%s%d.pt.tmp", conv_prefix, s), remove(path);
-    }
-    snprintf(path, sizeof(path), "%s.use", conv_prefix), remove(path);
-    api_conv_state = 0, api_conv_n = 0;
+    conv_remove_files();
     pin_none();
 }
 // The app closes and opens again: nothing of the model's memory is left, the files are
@@ -1338,17 +1379,6 @@ static void conv_job(const char* body, char* reply, size_t cap) {   // a request
     reply_text(reply, cap);
     api_conv_keep();
 }
-static long conv_file(int slot, const char* ext) {
-    char path[512];
-    snprintf(path, sizeof(path), "%s%d.%s", conv_prefix, slot, ext);
-    FILE* f = fopen(path, "rb");
-    if (!f) return -1;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fclose(f);
-    return n;
-}
-
 static void test_conv(void) {
     static char b1[4096], b1b[4096], b2[4096], b3[4096], hist[4096];
     static char r1[256], r1b[256], r2[256], r[256], want1b[256], want2[256];
@@ -1592,6 +1622,7 @@ typedef struct {
     int park_n, snap_n, pin_n, api_pin_n;
     MockCopy pin;
     uint32_t pin_ids[API_IDS];
+    uint64_t park_buf;
     uint32_t park_floor;
     unsigned seed;
 } World;
@@ -1605,6 +1636,7 @@ static void world_save(World* w) {
     w->park_n = eng.park_n, w->park_floor = eng.park_floor, w->snap_n = api_snap_n, w->seed = seed;
     w->pin = m_pin, w->pin_n = eng.pin_n, w->api_pin_n = api_pin_n;
     memcpy(w->pin_ids, api_pin_ids, sizeof(api_pin_ids));
+    w->park_buf = eng.park_buf;
 }
 static void world_load(const World* w) {
     m_state = w->state, m_park.state = w->park_state;
@@ -1615,6 +1647,7 @@ static void world_load(const World* w) {
     eng.park_n = w->park_n, eng.park_floor = w->park_floor, api_snap_n = w->snap_n, seed = w->seed;
     m_pin = w->pin, eng.pin_n = w->pin_n, api_pin_n = w->api_pin_n;
     memcpy(api_pin_ids, w->pin_ids, sizeof(api_pin_ids));
+    eng.park_buf = w->park_buf;
 }
 
 // The response body without the per-run ids, time and cached prefix length.
@@ -1760,6 +1793,108 @@ static void test27_tools(void) {
     CHECK(kept_vs_whole(b, &at) && at == head_q && saves == 1 && api_snap_n > head_q);
 }
 
+static void conv27_restart(void) {
+    api_snap_n = eng.park_n = 0;
+    eng.park_buf = 0;
+    api_conv_state = api_conv_n = conv_loads = 0;
+    m_state = 0x77777777u;
+    memset(m_kv, 0xAB, sizeof(m_kv));
+    memset(m_ring, 0xCD, sizeof(m_ring));
+    memset(&m_park, 0xEF, sizeof(m_park));
+}
+
+static void conv27_check(const char* body, const char* want, int whole, int at, int loads) {
+    conv_loads = 0;
+    run_job(body, NULL, 0);
+    answer_of(wire, ans_kept, sizeof(ans_kept));
+    CHECK(!strncmp(wire, "HTTP/1.1 200 OK", 15) && !strcmp(want, ans_kept));
+    CHECK(conv_loads == loads && cached_tokens_are(at) && prompt_len_seen == whole - at);
+    CHECK(at ? restores == 1 && restored_at == at : restores == 0);
+    api_conv_keep();
+}
+
+static void test27_conv(void) {
+    static char body[3][3][4096], want[3][3][4096];
+    int whole[3][3], head[3];
+    t27_begin();
+    conv_remove_files();
+    api_conv_slots = 3, api_conv_quota = 64, api_conv_reserve = 0, api_conv_min = 64;
+    for (int i = 0; i < 3; i++) {
+        char question[128], result[512];
+        snprintf(question, sizeof(question), "{\"role\":\"user\",\"content\":\"Weather in city %d?\"}", i);
+        snprintf(result, sizeof(result),
+                 ",{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_%d\",\"type\":\"function\","
+                 "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"%d\\\"}\"}}]},"
+                 "{\"role\":\"tool\",\"tool_call_id\":\"call_%d\",\"content\":\"%d C\"}", i, i, i, 20 + i);
+        for (int t = 0; t < 3; t++) {
+            snprintf(body[i][t], sizeof(body[i][t]), "{\"messages\":[%s,%s%s%s]," WEATHER_TOOL
+                     ",\"temperature\":0.7,\"seed\":77,\"max_tokens\":20}", T27_SYS, question, t ? result : "",
+                     t == 2 ? "," T27_A1 "," T27_Q2 : "");
+            api_snap_n = 0;
+            run_job(body[i][t], NULL, 0);
+            CHECK(!strncmp(wire, "HTTP/1.1 200 OK", 15) && cached_tokens_are(0));
+            answer_of(wire, want[i][t], sizeof(want[i][t]));
+            whole[i][t] = prompt_len_seen;
+        }
+    }
+    conv_on = 1;
+    conv27_restart();
+    for (int i = 0; i < 3; i++) {
+        conv27_check(body[i][0], want[i][0], whole[i][0], 0, 0);
+        head[i] = api_snap_n;
+        CHECK(head[i] >= api_conv_min && api_conv.slot[i].n == (uint32_t)head[i]);
+        CHECK(conv_file(i, "pt") == (long)(256 + 4 * head[i] + sizeof(m_park)));
+    }
+    conv27_restart();
+    for (int i = 0; i < 3; i++) {
+        conv27_check(body[i][1], want[i][1], whole[i][1], head[i], 1);
+        CHECK(saves == 0 && api_snap_n == head[i] && eng.park_buf && eng.park_n == head[i]);
+    }
+    for (int i = 0; i < 3; i++) {
+        conv27_check(body[i][2], want[i][2], whole[i][2], head[i], 1);
+        CHECK(saves == 1 && api_snap_n > head[i] && api_conv.slot[i].n == (uint32_t)api_snap_n);
+        head[i] = api_snap_n;
+    }
+    conv27_restart();
+    for (int i = 2; i >= 0; i--)
+        conv27_check(body[i][2], want[i][2], whole[i][2], head[i], 1);
+
+    conv27_restart();
+    eng.park_reach = (uint32_t)head[0] - 1;
+    conv27_check(body[0][2], want[0][2], whole[0][2], 0, 0);
+    CHECK(saves == 0 && !eng.park_n);
+    snap_room(0);
+    conv27_check(body[0][2], want[0][2], whole[0][2], 0, 0);
+    snap_room(1);
+
+    conv27_restart();
+    eng.a27_state = 2;
+    conv27_check(body[0][2], want[0][2], whole[0][2], 0, 0);
+    eng.a27_state = 0, eng.a27_head = 1;
+    conv27_check(body[0][2], want[0][2], whole[0][2], 0, 0);
+    eng.a27_head = 0;
+    CHECK(api_conv_state == 0 && saves == 0 && !eng.park_n);
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s0.pt", conv_prefix);
+    FILE* pt = fopen(path, "r+b");
+    CHECK(pt != NULL);
+    if (pt) {
+        CHECK(fseek(pt, -1, SEEK_END) == 0);
+        int byte = fgetc(pt);
+        CHECK(byte != EOF && fseek(pt, -1, SEEK_END) == 0 && fputc(byte ^ 1, pt) != EOF);
+        fclose(pt);
+    }
+    conv27_restart();
+    conv27_check(body[0][2], want[0][2], whole[0][2], 0, 1);
+    conv27_restart();
+    conv27_check(body[0][2], want[0][2], whole[0][2], head[0], 1);
+    conv27_restart();
+    conv_remove_files();
+    conv_on = 0;
+    api_conv_slots = 2, api_conv_quota = 768, api_conv_reserve = 1024, api_conv_min = 1024;
+}
+
 // The park's floor: a reply that writes past it drops the copy (the next request reads its prompt whole); a prompt
 // that passes it keeps nothing. The answers are the same as reading whole, only slower.
 static void test27_floor(void) {
@@ -1903,11 +2038,7 @@ static void test_alloc_failures(void) {
 }
 
 int main(int argc, char** argv) {
-#ifndef GARLIC_27B
-    if (argc > 1) snprintf(conv_prefix, sizeof(conv_prefix), "%s/api_run_test_conv", argv[1]);
-#else
-    (void)argc, (void)argv;
-#endif
+    if (argc > 1) snprintf(conv_prefix, sizeof(conv_prefix), "%s/" TEST_CONV_NAME, argv[1]);
     test_utf8();
     for (spec_on = 0; spec_on <= 1; spec_on++) {
         test_completion();
@@ -1951,6 +2082,7 @@ int main(int argc, char** argv) {
         test27_repeat_extend(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"temperature\":0.6");
         test27_repeat_extend(",\"think\":true,\"temperature\":0.6");   // (reasoning, then the answer)
         test27_tools();
+        test27_conv();
         test27_floor();
         test27_chat();
         test27_rings_needed();
