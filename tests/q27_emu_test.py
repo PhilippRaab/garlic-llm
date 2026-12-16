@@ -49,7 +49,7 @@ def close(a, b, tol):
 
 with tempfile.TemporaryDirectory() as td:
     s_file = Path(td) / "q27.s"
-    subprocess.run(CLANG + ["-S", str(ROOT / "shaders" / "q27.cl"), "-o", str(s_file)], check=True)
+    subprocess.run(CLANG + ["-DDELTA_SPLIT_ROWS", "-S", str(ROOT / "shaders" / "q27.cl"), "-o", str(s_file)], check=True)
     ASM = s_file.read_text()
 
 
@@ -251,6 +251,35 @@ want = np.stack([delta_ref(xs[i], A, dt, Sref, gw) for i in range(T_)])   # (the
 ok(close(mem.read(aout, T_ * VD).reshape(T_, VD), want, 2e-3), "delta_rows_q8: 3 tokens' outputs")
 q8_same(mem, aS, Sref, "delta_rows_q8")
 rows_state, rows_out = mem.read(aS, len(raw0.reshape(-1)), np.uint8).copy(), mem.read(aout, T_ * VD).copy()
+
+# The sharded state update leaves raw activations. The join must use both shards' RMS, not one RMS per shard.
+for name, initial, initial_f in (("delta_rows", S0f, S0f), ("delta_rows_h", S0, S0),
+                                 ("delta_rows_q8", raw0, S0q)):
+    mem = emu.Memory(32 << 20)
+    aA, adt, agw, ax = (put(mem, a) for a in (A, dt, gw, xs))
+    aS, aout = put(mem, initial), mem.alloc(T_ * VD * 4)
+    args = [ax, aA, adt, aS, agw, aout, NKH, NVH, EPS, LDX, T_]
+    run(name, "ppppppuufuu", args, NVH, 256, mem)
+    whole = mem.read(aout, T_ * VD)
+    whole_state = mem.read(aS, initial.nbytes, np.uint8)
+    mem.write(aS, initial)
+    mem.write(aout, np.full(T_ * VD, np.nan, np.float32))
+    run(name + "_split", "ppppppuufuu", args, 2 * NVH, 128, mem)
+    run("delta_rows_norm", "pppuufu", [ax, agw, aout, NKH, NVH, EPS, LDX], T_ * NVH, 128, mem)
+
+    Sref = initial_f.astype(np.float32)
+    want = np.concatenate([delta_ref(row, A, dt, Sref, gw) for row in xs])
+    got = mem.read(aout, T_ * VD)
+    ok(close(got, want, 2e-3) and close(got, whole, 1e-5), f"{name}_split: matches full-head normalized output")
+    if name == "delta_rows_q8":
+        q8_same(mem, aS, Sref, name + "_split")
+        ok(np.array_equal(mem.read(aS, initial.nbytes, np.uint8), whole_state),
+           f"{name}_split: identical packed codes and scales to unsplit")
+    else:
+        state = mem.read(aS, initial.size, initial.dtype).reshape(Sref.shape)
+        ok(close(state, Sref.astype(initial.dtype), 2e-3) and
+           close(state, whole_state.view(initial.dtype).reshape(Sref.shape), 1e-5),
+           f"{name}_split: state matches reference and unsplit")
 
 # ---- several tokens a pass (chat/engine_spec27.inc): the token's row stored, the draft rows not, then the commit ----
 # One token a pass: T_ passes of one row, the state stored (rounded to int8) and loaded back between them

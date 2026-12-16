@@ -347,78 +347,137 @@ void conv_silu_rows(global float* x, global const float* w, global float* state,
     s[2] = s2;
 }
 
-// delta_step (qwen35.cl) for `rows` consecutive tokens: the state of value head GID is read once, updated token by
-// token in registers (the same operations in the same order as delta_step) and written once. x rows of ldx floats,
-// out rows of n_vh * DV.
-kernel __attribute__((reqd_work_group_size(256, 1, 1)))
-void delta_rows(global const float* x, global const float* A, global const float* dt_bias, global float* S_all,
-                global const float* gw, global float* out, uint n_kh, uint n_vh, float eps, uint ldx, uint rows) {
-    local float qs[DK], ks[DK];
-    local float red[256];
-    uint h = GID, t = LID, kh = h / (n_vh / n_kh);
-    uint kd = n_kh * DK, vd = n_vh * DV;
-    uint vi = t & 127, k0 = (t >> 7) * 64;
-    global float* S = S_all + (ulong)h * DK * DV + (ulong)k0 * DV + vi;
-    float st[64];
-#pragma unroll
-    for (uint i = 0; i < 64; i++) st[i] = S[(ulong)i * DV];
-    float Ah = A[h], dth = dt_bias[h], gwt = t < DV ? gw[t] : 0.0f;
-    for (uint r = 0; r < rows; r++) {
-        global const float* xr = x + (ulong)r * ldx;
-        global const float* vin = xr + 2 * kd + h * DV;
-        float b = xr[2 * kd + 2 * vd + h], a = xr[2 * kd + 2 * vd + n_vh + h];
-
-        float val = t < DK ? xr[kh * DK + t] : xr[kd + kh * DK + (t - DK)];
-        red[t] = val * val;
+// The first two tree levels pair the four 32-lane quarters through LDS. On GFX7
+// ds_swizzle's XOR mode stays inside 32 lanes; both halves of a wave compute the same sum.
+static inline void delta_reduce_ready(local float* red, uint t, uint n, uint threads) {
+    BARRIER();
+#ifndef __AMDGCN__
+    for (uint s = 64; s > 0; s >>= 1) {
+        for (uint j = t; j < n; j += threads)
+            if ((j & 127) < s) red[j] += red[j + s];
         BARRIER();
-        for (uint s = 64; s > 0; s >>= 1) {
-            if ((t & 127) < s) red[t] += red[t + s];
-            BARRIER();
-        }
-        float nrm = rsq(red[t & 128] + 1e-6f);
-        if (t < DK) qs[t] = val * nrm * 0.08838834764831845f;     // 1 / sqrt(128)
-        else ks[t - DK] = val * nrm;
-        BARRIER();
-
-        float beta = 1.0f / (1.0f + exp_(-b));
-        float sp = a + dth;
-        sp = sp > 20.0f ? sp : __builtin_log2f(1.0f + exp_(sp)) * 0.69314718f;   // softplus
-        float decay = exp_(Ah * sp);
-
-        float kv = 0.0f;
-#pragma unroll
-        for (uint i = 0; i < 64; i++) {
-            st[i] = st[i] * decay;
-            kv += st[i] * ks[k0 + i];
-        }
-        red[t] = kv;
-        BARRIER();
-        float delta = (vin[vi] - (red[vi] + red[vi + 128])) * beta;
-        BARRIER();
-        float o = 0.0f;
-#pragma unroll
-        for (uint i = 0; i < 64; i++) {
-            st[i] += ks[k0 + i] * delta;
-            o += st[i] * qs[k0 + i];
-        }
-        red[t] = o;
-        BARRIER();
-        o = red[vi] + red[vi + 128];
-        BARRIER();
-
-        red[t] = t < DV ? o * o : 0.0f;
-        BARRIER();
-        for (uint s = 64; s > 0; s >>= 1) {
-            if (t < s) red[t] += red[t + s];
-            BARRIER();
-        }
-        if (t < DV) {
-            float rr = rsq(red[0] / (float)DV + eps), zz = xr[2 * kd + vd + h * DV + t];
-            out[(ulong)r * vd + h * DV + t] = o * rr * gwt * (zz / (1.0f + exp_(-zz)));
-        }
-        BARRIER();   // (red, qs and ks are rewritten by the next token)
     }
-#pragma unroll
-    for (uint i = 0; i < 64; i++) S[(ulong)i * DV] = st[i];
+#endif
 }
 
+static inline float delta_sum128(local const float* red, uint t) {
+#ifdef __AMDGCN__
+#pragma clang fp reassociate(off)
+    uint j = t & 31;
+    float sum = (red[j] + red[j + 64]) + (red[j + 32] + red[j + 96]);
+#define DELTA_XOR(s) sum += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(  \
+        __builtin_bit_cast(int, sum), 31 | ((s) << 10)))
+    DELTA_XOR(16);
+    DELTA_XOR(8);
+    DELTA_XOR(4);
+    DELTA_XOR(2);
+    DELTA_XOR(1);
+#undef DELTA_XOR
+    return sum;
+#else
+    return red[0];
+#endif
+}
+
+static inline float delta_apply_norm(float o, float sum, float eps, float gw, float z) {
+    return o * rsq(sum / (float)DV + eps) * gw * (z / (1.0f + exp_(-z)));
+}
+
+static inline void delta_row(global const float* xr, global float* out, private float* st,
+                             local float* qs, local float* ks, local float* red, uint h, uint kh,
+                             uint kd, uint vd, uint n_vh, uint vi, uint k0, uint cols,
+                             float Ah, float dth, float gwt, float eps) {
+    uint t = LID, j = t & (DK - 1);
+    int split = cols != DV;
+    float val = xr[(t < DK ? 0 : kd) + kh * DK + j], kval = 0.0f;
+    red[t] = val * val;
+    if (split) {
+        kval = xr[kd + kh * DK + j];
+        red[t + DK] = kval * kval;
+    }
+    delta_reduce_ready(red, t, 2 * DK, 2 * cols);
+    float nrm = rsq(delta_sum128(red + (t & DK), t) + 1e-6f);
+    if (t < DK) qs[j] = val * nrm * 0.08838834764831845f;   // 1 / sqrt(128)
+    else ks[j] = val * nrm;
+    if (split) ks[j] = kval * rsq(delta_sum128(red + DK, t) + 1e-6f);
+    BARRIER();
+
+    float b = xr[2 * kd + 2 * vd + h], a = xr[2 * kd + 2 * vd + n_vh + h];
+    float beta = 1.0f / (1.0f + exp_(-b));
+    float sp = a + dth;
+    sp = sp > 20.0f ? sp : __builtin_log2f(1.0f + exp_(sp)) * 0.69314718f;
+    float decay = exp_(Ah * sp);
+
+    float kv = 0.0f;
+#pragma unroll
+    for (uint i = 0; i < 64; i++) {
+        st[i] = st[i] * decay;
+        kv += st[i] * ks[k0 + i];
+    }
+    red[t] = kv;
+    BARRIER();
+    j = t & (cols - 1);
+    float delta = (xr[2 * kd + h * DV + vi] - (red[j] + red[j + cols])) * beta;
+    BARRIER();
+    float o = 0.0f;
+#pragma unroll
+    for (uint i = 0; i < 64; i++) {
+        st[i] += ks[k0 + i] * delta;
+        o += st[i] * qs[k0 + i];
+    }
+    red[t] = o;
+    BARRIER();
+    o = red[j] + red[j + cols];
+    BARRIER();
+    if (split) {
+        if (t < cols) out[vi] = o;
+    } else {
+        if (t < DV) red[t] = o * o;
+        delta_reduce_ready(red, t, DV, 2 * cols);
+        if (t < DV) {
+            float z = xr[2 * kd + vd + h * DV + vi];
+            out[vi] = delta_apply_norm(o, delta_sum128(red, t), eps, gwt, z);
+        }
+        BARRIER();   // the next row reuses red
+    }
+}
+
+// Hold the state's two 64-row halves in registers across the token batch.
+#define DELTA_FP_ROWS(name, type, cols)                                                                       \
+kernel __attribute__((reqd_work_group_size(2 * (cols), 1, 1)))                                                \
+void name(global const float* x, global const float* A, global const float* dt_bias, global type* S_all,        \
+          global const float* gw, global float* out, uint n_kh, uint n_vh, float eps, uint ldx, uint rows) {     \
+    local float qs[DK], ks[DK], red[2 * DK];                                                                  \
+    uint t = LID, h = GID / (DV / (cols)), kh = h / (n_vh / n_kh);                                              \
+    uint kd = n_kh * DK, vd = n_vh * DV;                                                                       \
+    uint vi = (GID % (DV / (cols))) * (cols) + (t % (cols)), k0 = (t / (cols)) * 64;                             \
+    global type* S = S_all + (ulong)h * DK * DV + k0 * DV + vi;                                                 \
+    float st[64];                                                                                            \
+    _Pragma("unroll") for (uint i = 0; i < 64; i++) st[i] = (float)S[i * DV];                                    \
+    float Ah = A[h], dth = dt_bias[h], gwt = (cols) == DV && t < DV ? gw[vi] : 0.0f;                            \
+    for (uint r = 0; r < rows; r++)                                                                            \
+        delta_row(x + (ulong)r * ldx, out + (ulong)r * vd + h * DV, st, qs, ks, red,                             \
+                  h, kh, kd, vd, n_vh, vi, k0, (cols), Ah, dth, gwt, eps);                                      \
+    _Pragma("unroll") for (uint i = 0; i < 64; i++) S[i * DV] = (type)st[i];                                     \
+}
+
+DELTA_FP_ROWS(delta_rows, float, DV)
+
+#ifdef DELTA_SPLIT_ROWS
+DELTA_FP_ROWS(delta_rows_split, float, DV / 2)
+
+// Columns are independent until the output RMS. One group joins both shards
+// for each (row, head), after the state-update dispatch has finished.
+kernel __attribute__((reqd_work_group_size(DV, 1, 1)))
+void delta_rows_norm(global const float* x, global const float* gw, global float* out,
+                     uint n_kh, uint n_vh, float eps, uint ldx) {
+    local float red[DV];
+    uint t = LID, h = GID % n_vh, r = GID / n_vh, vd = n_vh * DV;
+    global float* dst = out + (ulong)r * vd + h * DV + t;
+    float o = *dst;
+    red[t] = o * o;
+    delta_reduce_ready(red, t, DV, DV);
+    float z = x[(ulong)r * ldx + 2 * n_kh * DK + vd + h * DV + t];
+    *dst = delta_apply_norm(o, delta_sum128(red, t), eps, gw[t], z);
+}
+#endif
