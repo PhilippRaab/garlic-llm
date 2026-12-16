@@ -19,7 +19,7 @@
 // result's last bits are not those of 144 waves (the same sums in another order).
 #define ATTN_WAVES_9B 72
 
-enum { AK_R1H4, AK_R2H4, AK_R3H4, AK_R1H6, AK_R2H6, AK_R3H3, AK_N };
+enum { AK_R1H4, AK_R2H4, AK_R3H4, AK_R1H6, AK_R2H6, AK_R3H3, AK_R4H4, AK_N };
 
 static struct {
     int ready, on, fmt;                // fmt: 0 4-bit k and v, 1 3-bit, 2 2-bit k and 3-bit v
@@ -34,7 +34,7 @@ static void attn_long_init(Engine* e) {
     static const char* pre[3] = {"attn_tq_", "attn_tq33_", "attn_tq23_"};
     static const char* prew[3] = {"attn_tqw_", "attn_tq33w_", "attn_tq23w_"};
     static const char* qkw[3] = {"qk_rope_cache_tqw_rows", "qk_rope_cache_tq33w_rows", "qk_rope_cache_tq23w_rows"};
-    static const char* suf[AK_N] = {"r1h4", "r2h4", "r3h4", "r1h6", "r2h6", "r3h3"};
+    static const char* suf[AK_N] = {"r1h4", "r2h4", "r3h4", "r1h6", "r2h6", "r3h3", "r4h4"};
     g_attn.ready = 1;
     for (int i = 0; i < e->nk; i++) {
         const char* n = e->k[i].name;
@@ -138,11 +138,13 @@ static int attn_long_go(Engine* e, const GpuKernel* const* K, int windowed, uint
     // times its waves per kv head and chunk (rows past n in a wave are worked out and dropped)
     static const struct { int slot; uint32_t nr, nh, gq, valu; } opt[AK_N] = {
         {AK_R1H4, 1, 4, 4, 3400}, {AK_R2H4, 2, 4, 4, 5600}, {AK_R3H4, 3, 4, 4, 7800},
-        {AK_R1H6, 1, 6, 6, 4300}, {AK_R2H6, 2, 6, 6, 7700}, {AK_R3H3, 3, 3, 6, 6160}};
+        {AK_R1H6, 1, 6, 6, 4300}, {AK_R2H6, 2, 6, 6, 7700}, {AK_R3H3, 3, 3, 6, 6160},
+        {AK_R4H4, 4, 4, 4, 10000}};
     uint32_t gq = e->n_heads / e->n_kv, nr = 0, nh = 0, best = ~0u;
     const GpuKernel* k = NULL;
     for (int i = 0; i < AK_N; i++) {
         if (opt[i].gq != gq || !K[opt[i].slot]) continue;
+        if (opt[i].slot == AK_R4H4 && (n < 8 || windowed || g_attn.fmt || !engine_is_9b(e))) continue;
         uint32_t cost = (n + opt[i].nr - 1) / opt[i].nr * (gq / opt[i].nh) * opt[i].valu;
         if (cost < best) best = cost, k = K[opt[i].slot], nr = opt[i].nr, nh = opt[i].nh;
     }
