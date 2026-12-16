@@ -224,73 +224,11 @@ void delta_step_h(global const float* x, global const float* A, global const flo
     }
 }
 
-kernel __attribute__((reqd_work_group_size(256, 1, 1)))
-void delta_rows_h(global const float* x, global const float* A, global const float* dt_bias, global half_t* S_all,
-                  global const float* gw, global float* out, uint n_kh, uint n_vh, float eps, uint ldx, uint rows) {
-    local float qs[DK], ks[DK];
-    local float red[256];
-    uint h = GID, t = LID, kh = h / (n_vh / n_kh);
-    uint kd = n_kh * DK, vd = n_vh * DV;
-    uint vi = t & 127, k0 = (t >> 7) * 64;
-    global half_t* S = S_all + (ulong)h * DK * DV + (ulong)k0 * DV + vi;
-    float st[64];
-#pragma unroll
-    for (uint i = 0; i < 64; i++) st[i] = (float)S[(ulong)i * DV];
-    float Ah = A[h], dth = dt_bias[h], gwt = t < DV ? gw[t] : 0.0f;
-    for (uint r = 0; r < rows; r++) {
-        global const float* xr = x + (ulong)r * ldx;
-        global const float* vin = xr + 2 * kd + h * DV;
-        float b = xr[2 * kd + 2 * vd + h], a = xr[2 * kd + 2 * vd + n_vh + h];
-        float val = t < DK ? xr[kh * DK + t] : xr[kd + kh * DK + (t - DK)];
-        red[t] = val * val;
-        BARRIER();
-        for (uint s = 64; s > 0; s >>= 1) {
-            if ((t & 127) < s) red[t] += red[t + s];
-            BARRIER();
-        }
-        float nrm = rsq(red[t & 128] + 1e-6f);
-        if (t < DK) qs[t] = val * nrm * 0.08838834764831845f;
-        else ks[t - DK] = val * nrm;
-        BARRIER();
-        float beta = 1.0f / (1.0f + exp_(-b));
-        float sp = a + dth;
-        sp = sp > 20.0f ? sp : __builtin_log2f(1.0f + exp_(sp)) * 0.69314718f;
-        float decay = exp_(Ah * sp);
-        float kv = 0.0f;
-#pragma unroll
-        for (uint i = 0; i < 64; i++) {
-            st[i] = st[i] * decay;
-            kv += st[i] * ks[k0 + i];
-        }
-        red[t] = kv;
-        BARRIER();
-        float delta = (vin[vi] - (red[vi] + red[vi + 128])) * beta;
-        BARRIER();
-        float o = 0.0f;
-#pragma unroll
-        for (uint i = 0; i < 64; i++) {
-            st[i] += ks[k0 + i] * delta;
-            o += st[i] * qs[k0 + i];
-        }
-        red[t] = o;
-        BARRIER();
-        o = red[vi] + red[vi + 128];
-        BARRIER();
-        red[t] = t < DV ? o * o : 0.0f;
-        BARRIER();
-        for (uint s = 64; s > 0; s >>= 1) {
-            if (t < s) red[t] += red[t + s];
-            BARRIER();
-        }
-        if (t < DV) {
-            float rr = rsq(red[0] / (float)DV + eps), zz = xr[2 * kd + vd + h * DV + t];
-            out[(ulong)r * vd + h * DV + t] = o * rr * gwt * (zz / (1.0f + exp_(-zz)));
-        }
-        BARRIER();
-    }
-#pragma unroll
-    for (uint i = 0; i < 64; i++) S[(ulong)i * DV] = (half_t)st[i];
-}
+DELTA_FP_ROWS(delta_rows_h, half_t, DV)
+
+#ifdef DELTA_SPLIT_ROWS
+DELTA_FP_ROWS(delta_rows_h_split, half_t, DV / 2)
+#endif
 
 // ---- the DeltaNet state in int8, a float per 32 values of a row ("g32": KL 0.0038 at 16K, measured in the cloud) --------------
 // Per value head: q [DK][DV] signed bytes, then the scales [DK][DV / 32] floats; a value is q * scale. 18 KiB a head
@@ -311,17 +249,18 @@ static inline float s8_inv(float m) {
 #endif
 }
 
-// st[64]: rows k0 .. k0 + 63 of column vi (this thread's), the new state in float
-#define S8_STORE(S8, st, t, vi, k0, tile)                                                                         \
+// st[64]: rows k0 .. k0 + 63 of this thread's column. vi is relative to the shard.
+#define S8_STORE_TILE(S8, st, t, vi, k0, tile, groups, first)                                                     \
     _Pragma("unroll") for (uint p = 0; p < DK / 32; p++) {                                                         \
         if ((k0) == (p / 2) * 64) {                                                                                \
             _Pragma("unroll") for (uint i = 0; i < 32; i++)                                                        \
-                (tile)[i * S8_LD + ((vi) >> 5) * 33 + ((vi) & 31)] = (st)[(p % 2) * 32 + i];                        \
+                (tile)[i * (groups) * 33 + ((vi) >> 5) * 33 + ((vi) & 31)] = (st)[(p % 2) * 32 + i];               \
         }                                                                                                          \
         BARRIER();                                                                                                 \
-        if ((t) < 32 * (DV / 32)) {                                                                                \
-            uint row_ = (t) >> 2, g_ = (t) & 3;                                                                    \
-            local const float* v_ = (tile) + row_ * S8_LD + g_ * 33;                                               \
+        if ((t) < 32 * (groups)) {                                                                                \
+            uint row_ = (t) / (groups), g_ = (t) % (groups);                                                      \
+            local const float* v_ = (tile) + row_ * (groups) * 33 + g_ * 33;                                      \
+            g_ += (first);                                                                                       \
             float m_ = 0.0f;                                                                                       \
             for (uint i = 0; i < 32; i++) m_ = __builtin_fmaxf(m_, __builtin_fabsf(v_[i]));                       \
             float inv_ = s8_inv(m_);                                                                               \
@@ -338,6 +277,8 @@ static inline float s8_inv(float m) {
         }                                                                                                          \
         BARRIER();                                                                                                 \
     }
+
+#define S8_STORE(S8, st, t, vi, k0, tile) S8_STORE_TILE(S8, st, t, vi, k0, tile, DV / 32, 0)
 
 kernel __attribute__((reqd_work_group_size(256, 1, 1)))
 void delta_step_q8(global const float* x, global const float* A, global const float* dt_bias, global char* S_all,
@@ -402,74 +343,32 @@ void delta_step_q8(global const float* x, global const float* A, global const fl
     S8_STORE(S8, st, t, vi, k0, tile)
 }
 
-kernel __attribute__((reqd_work_group_size(256, 1, 1)))
-void delta_rows_q8(global const float* x, global const float* A, global const float* dt_bias, global char* S_all,
-                   global const float* gw, global float* out, uint n_kh, uint n_vh, float eps, uint ldx, uint rows) {
-    local float qs[DK], ks[DK];
-    local float red[256];
-    local float tile[32 * S8_LD];
-    uint h = GID, t = LID, kh = h / (n_vh / n_kh);
-    uint kd = n_kh * DK, vd = n_vh * DV;
-    uint vi = t & 127, k0 = (t >> 7) * 64;
-    global char* S8 = S_all + (ulong)h * S8_HEAD;
-    global const float* SC = (global const float*)(S8 + DK * DV);
-    float st[64];
-#pragma unroll
-    for (uint i = 0; i < 64; i++) st[i] = (float)S8[(k0 + i) * DV + vi] * SC[(k0 + i) * (DV / 32) + (vi >> 5)];
-    float Ah = A[h], dth = dt_bias[h], gwt = t < DV ? gw[t] : 0.0f;
-    for (uint r = 0; r < rows; r++) {
-        global const float* xr = x + (ulong)r * ldx;
-        global const float* vin = xr + 2 * kd + h * DV;
-        float b = xr[2 * kd + 2 * vd + h], a = xr[2 * kd + 2 * vd + n_vh + h];
-        float val = t < DK ? xr[kh * DK + t] : xr[kd + kh * DK + (t - DK)];
-        red[t] = val * val;
-        BARRIER();
-        for (uint s = 64; s > 0; s >>= 1) {
-            if ((t & 127) < s) red[t] += red[t + s];
-            BARRIER();
-        }
-        float nrm = rsq(red[t & 128] + 1e-6f);
-        if (t < DK) qs[t] = val * nrm * 0.08838834764831845f;
-        else ks[t - DK] = val * nrm;
-        BARRIER();
-        float beta = 1.0f / (1.0f + exp_(-b));
-        float sp = a + dth;
-        sp = sp > 20.0f ? sp : __builtin_log2f(1.0f + exp_(sp)) * 0.69314718f;
-        float decay = exp_(Ah * sp);
-        float kv = 0.0f;
-#pragma unroll
-        for (uint i = 0; i < 64; i++) {
-            st[i] = st[i] * decay;
-            kv += st[i] * ks[k0 + i];
-        }
-        red[t] = kv;
-        BARRIER();
-        float delta = (vin[vi] - (red[vi] + red[vi + 128])) * beta;
-        BARRIER();
-        float o = 0.0f;
-#pragma unroll
-        for (uint i = 0; i < 64; i++) {
-            st[i] += ks[k0 + i] * delta;
-            o += st[i] * qs[k0 + i];
-        }
-        red[t] = o;
-        BARRIER();
-        o = red[vi] + red[vi + 128];
-        BARRIER();
-        red[t] = t < DV ? o * o : 0.0f;
-        BARRIER();
-        for (uint s = 64; s > 0; s >>= 1) {
-            if (t < s) red[t] += red[t + s];
-            BARRIER();
-        }
-        if (t < DV) {
-            float rr = rsq(red[0] / (float)DV + eps), zz = xr[2 * kd + vd + h * DV + t];
-            out[(ulong)r * vd + h * DV + t] = o * rr * gwt * (zz / (1.0f + exp_(-zz)));
-        }
-        BARRIER();
-    }
-    S8_STORE(S8, st, t, vi, k0, tile)
+#define DELTA_Q8_ROWS(name, cols)                                                                            \
+kernel __attribute__((reqd_work_group_size(2 * (cols), 1, 1)))                                                 \
+void name(global const float* x, global const float* A, global const float* dt_bias, global char* S_all,       \
+          global const float* gw, global float* out, uint n_kh, uint n_vh, float eps, uint ldx, uint rows) {    \
+    local float qs[DK], ks[DK], red[2 * DK];                                                                  \
+    local float tile[32 * ((cols) / 32) * 33];                                                               \
+    uint t = LID, h = GID / (DV / (cols)), kh = h / (n_vh / n_kh);                                             \
+    uint kd = n_kh * DK, vd = n_vh * DV;                                                                      \
+    uint col0 = (GID % (DV / (cols))) * (cols), vi = col0 + (t % (cols)), k0 = (t / (cols)) * 64;                \
+    global char* S8 = S_all + (ulong)h * S8_HEAD;                                                             \
+    global const float* SC = (global const float*)(S8 + DK * DV);                                              \
+    float st[64];                                                                                            \
+    _Pragma("unroll") for (uint i = 0; i < 64; i++)                                                           \
+        st[i] = (float)S8[(k0 + i) * DV + vi] * SC[(k0 + i) * (DV / 32) + (vi >> 5)];                          \
+    float Ah = A[h], dth = dt_bias[h], gwt = (cols) == DV && t < DV ? gw[vi] : 0.0f;                           \
+    for (uint r = 0; r < rows; r++)                                                                           \
+        delta_row(x + (ulong)r * ldx, out + (ulong)r * vd + h * DV, st, qs, ks, red,                            \
+                  h, kh, kd, vd, n_vh, vi, k0, (cols), Ah, dth, gwt, eps);                                     \
+    S8_STORE_TILE(S8, st, t, vi - col0, k0, tile, (cols) / 32, col0 / 32)                                     \
 }
+
+DELTA_Q8_ROWS(delta_rows_q8, DV)
+
+#ifdef DELTA_SPLIT_ROWS
+DELTA_Q8_ROWS(delta_rows_q8_split, DV / 2)
+#endif
 
 // The state in st rounded as S8_STORE stores it and the next kernel loads it back (codes times the group's scale),
 // without touching the memory: between the rows of several tokens a pass, so that each row sees the state one token
@@ -528,55 +427,8 @@ void delta_rows_q8_v(global const float* x, global const float* A, global const 
     for (uint i = 0; i < 64; i++) st[i] = (float)S8[(k0 + i) * DV + vi] * SC[(k0 + i) * (DV / 32) + (vi >> 5)];
     float Ah = A[h], dth = dt_bias[h], gwt = t < DV ? gw[t] : 0.0f;
     for (uint r = 0; r < rows; r++) {
-        global const float* xr = x + (ulong)r * ldx;
-        global const float* vin = xr + 2 * kd + h * DV;
-        float b = xr[2 * kd + 2 * vd + h], a = xr[2 * kd + 2 * vd + n_vh + h];
-        float val = t < DK ? xr[kh * DK + t] : xr[kd + kh * DK + (t - DK)];
-        red[t] = val * val;
-        BARRIER();
-        for (uint s = 64; s > 0; s >>= 1) {
-            if ((t & 127) < s) red[t] += red[t + s];
-            BARRIER();
-        }
-        float nrm = rsq(red[t & 128] + 1e-6f);
-        if (t < DK) qs[t] = val * nrm * 0.08838834764831845f;
-        else ks[t - DK] = val * nrm;
-        BARRIER();
-        float beta = 1.0f / (1.0f + exp_(-b));
-        float sp = a + dth;
-        sp = sp > 20.0f ? sp : __builtin_log2f(1.0f + exp_(sp)) * 0.69314718f;
-        float decay = exp_(Ah * sp);
-        float kv = 0.0f;
-#pragma unroll
-        for (uint i = 0; i < 64; i++) {
-            st[i] = st[i] * decay;
-            kv += st[i] * ks[k0 + i];
-        }
-        red[t] = kv;
-        BARRIER();
-        float delta = (vin[vi] - (red[vi] + red[vi + 128])) * beta;
-        BARRIER();
-        float o = 0.0f;
-#pragma unroll
-        for (uint i = 0; i < 64; i++) {
-            st[i] += ks[k0 + i] * delta;
-            o += st[i] * qs[k0 + i];
-        }
-        red[t] = o;
-        BARRIER();
-        o = red[vi] + red[vi + 128];
-        BARRIER();
-        red[t] = t < DV ? o * o : 0.0f;
-        BARRIER();
-        for (uint s = 64; s > 0; s >>= 1) {
-            if (t < s) red[t] += red[t + s];
-            BARRIER();
-        }
-        if (t < DV) {
-            float rr = rsq(red[0] / (float)DV + eps), zz = xr[2 * kd + vd + h * DV + t];
-            out[(ulong)r * vd + h * DV + t] = o * rr * gwt * (zz / (1.0f + exp_(-zz)));
-        }
-        BARRIER();
+        delta_row(x + (ulong)r * ldx, out + (ulong)r * vd + h * DV, st, qs, ks, red,
+                  h, kh, kd, vd, n_vh, vi, k0, DV, Ah, dth, gwt, eps);
         if (r + 1 < rows) {
             S8_ROUND(st, t, vi, k0, tile)
         }

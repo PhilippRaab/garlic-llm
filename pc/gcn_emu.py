@@ -83,7 +83,8 @@ class Kernel:
 
 
 def parse_inst(text):
-    t = text.replace(",", " ")
+    t = re.sub(r"offset:swizzle\(SWAP,(\d+)\)", lambda m: f"offset:{31 | (int(m[1]) << 10)}", text)
+    t = t.replace(",", " ")
     toks = t.split()
     op, rest = toks[0], toks[1:]
     args, mods = [], {}
@@ -473,6 +474,18 @@ def exec_inst(w, inst, mem, lds):
         return
 
     # ---- LDS ---------------------------------------------------------------------------------------------------
+    if op == "ds_swizzle_b32":
+        offset = inst.mods.get("offset", 0)
+        if offset & 0x8000:
+            src = (LANES & ~3) | ((offset >> (2 * (LANES & 3))) & 3)
+        else:
+            src = (LANES & ~31) | ((((LANES & 31) & (offset & 31)) | ((offset >> 5) & 31)) ^ (offset >> 10))
+        result = np.where(m[src], w.vget(a[1])[src], np.uint32(0))
+        dst = reg_range(a[0])[1]
+        w.v[dst][m] = POISON
+        w.lgq.append(("v", [dst], [result], m.copy()))
+        w.pc += 1
+        return
     if op.startswith("ds_"):
         addr = w.vget(a[1] if op.startswith("ds_read") else a[0]).astype(np.int64) + inst.mods.get("offset", 0)
         if op.startswith("ds_read"):
