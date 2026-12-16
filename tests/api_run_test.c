@@ -326,8 +326,12 @@ static int tok_piece(const Tokenizer* t, uint32_t id, const uint8_t** bytes) {
     return 1;
 }
 
-static int engine_run(MockEngine* e, const uint32_t* tokens, int n, int pos0, float temperature, unsigned sd,
-                      uint32_t* next) {
+#define ENGINE_RUN_CONT 1   // as engine.h's
+// the prompt pieces of the current job: 1 if the token after the piece was drawn (the piece ends its range), and
+// the pieces that continue one (ENGINE_RUN_CONT)
+static int piece_sample[64], piece_cont[64], npieces;
+static int engine_run_ex(MockEngine* e, const uint32_t* tokens, int n, int pos0, float temperature, unsigned sd,
+                         uint32_t* next, int flags) {
     (void)sd;
     engine_calls++;
     if (engine_calls == fail_engine_at) {
@@ -335,6 +339,10 @@ static int engine_run(MockEngine* e, const uint32_t* tokens, int n, int pos0, fl
         return -1;
     }
     if (prompt_phase) {   // the prompt, in pieces: from 0, or from where a restored state left it
+        if (npieces < 64) {
+            piece_sample[npieces] = next != NULL;
+            piece_cont[npieces++] = (flags & ENGINE_RUN_CONT) != 0;
+        }
         if (pos0 == 0) next_pos = 0;
         if (restored_at == -2) restored_at = pos0, next_pos = pos0;
         prompt_len_seen += n, first_temp = temperature, prompt_last = tokens[n - 1];
@@ -347,13 +355,18 @@ static int engine_run(MockEngine* e, const uint32_t* tokens, int n, int pos0, fl
     if (pos0 != next_pos) pos_errors++;
     if (pos0 + n > e->ctx_limit) ctx_errors++;
     next_pos += n;
+    m_touch(e, pos0, n);
+    for (int k = 0; k < n; k++) m_feed(tokens[k], pos0 + k);
+    if (!next) return 0;   // a prompt piece more pieces follow: nothing draws the token after its last one
     if (prompt_phase) *next = script_k < script_len ? script[script_k] : IM_END;   // (taken when the reply begins)
     else if (script_k < script_len) *next = script[script_k++];
     else *next = IM_END;
-    m_touch(e, pos0, n);
-    for (int k = 0; k < n; k++) m_feed(tokens[k], pos0 + k);
     if (model_on) *next = m_draw(pos0 + n - 1, temperature, sd);
     return 0;
+}
+static int engine_run(MockEngine* e, const uint32_t* tokens, int n, int pos0, float temperature, unsigned sd,
+                      uint32_t* next) {
+    return engine_run_ex(e, tokens, n, pos0, temperature, sd, next, 0);
 }
 
 // as engine_spec.inc: tok goes in at pos0, up to max_new - 1 tokens of the draft are kept, and the next one is drawn
@@ -438,6 +451,7 @@ static void run_job(const char* body, const uint32_t* sc, int sc_len) {
     engine_calls = 0;
     fed = 0;
     close_fed = 0;
+    npieces = 0;
     saves = restores = 0, restored_at = -1;
     pin_saves = pin_loads = 0;
     ApiJob job;
@@ -700,6 +714,36 @@ static void test_long_prompt(void) {
 }
 
 // A whole reply cut by max_tokens between the two halves of "é" ends before it: the JSON stays valid UTF-8.
+// A prompt of several API_CHUNK pieces: the pieces before the last of their range only feed positions (nothing
+// draws their last token), the piece that ends the prompt still draws it, and the pieces after the first of a
+// range go as continuations (ENGINE_RUN_CONT).
+static void test_prefill_chunks(void) {
+    static const uint32_t sc[] = {'O' + 1, 'K' + 1};
+    eng.ctx_limit = 4096;
+    char body[2400];
+    char xs[1100];
+    memset(xs, 'x', sizeof(xs) - 1);
+    xs[sizeof(xs) - 1] = 0;
+    snprintf(body, sizeof(body), "{\"messages\":[{\"role\":\"user\",\"content\":\"%.*s\"}]}", 1000, xs);
+    run_job(body, sc, 2);
+    CHECK(strncmp(wire, "HTTP/1.1 200 OK", 15) == 0);
+    CHECK(strstr(wire, "\"content\":\"OK\"") != NULL);
+    // 608 + 17 tokens (test_completion's count) in pieces of 256: 3 before the assistant's turn, then its one piece
+    CHECK(npieces >= 4);
+    CHECK(npieces <= 64);
+    int sampled = 0, skipped = 0, cont = 0;
+    for (int i = 0; i < npieces && i < 64; i++) {
+        sampled += piece_sample[i];
+        skipped += !piece_sample[i];
+        cont += piece_cont[i];
+    }
+    CHECK(skipped >= 2);             // the pieces that no piece of the prompt follows kept sampling as before...
+    CHECK(sampled >= 1 && piece_sample[npieces - 1] == 1);   // ...but the one ending the prompt still draws
+    CHECK(sampled < npieces);        // (not every piece draws: the win this test is for)
+    CHECK(cont >= 1);                // pieces after a range's first go as continuations
+    CHECK(pos_errors == 0 && ctx_errors == 0);
+}
+
 static void test_cut_char(void) {
     static const uint32_t sc[] = {'a' + 1, 500, 501};
     run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":2}", sc, 3);
@@ -1875,6 +1919,7 @@ int main(int argc, char** argv) {
         test_spec();
         test_stop();
         test_long_prompt();
+        test_prefill_chunks();
         test_cut_char();
         test_think_request();
         test_think_who();
