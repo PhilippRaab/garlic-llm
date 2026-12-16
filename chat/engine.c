@@ -1899,7 +1899,7 @@ int engine_run_ex(Engine* e, const uint32_t* tokens, int n, int pos0, float temp
             prefill(e, e->staging + (uint64_t)c * e->pf_rows * rowb, tokens + i0, (uint32_t)k, (uint32_t)(pos0 + i0),
                     sample && i0 + k == n, inv_temp, seed);
 #ifdef GARLIC_SPEC
-            if (sample && spec_active(e))
+            if (spec_active(e))
                 spec_prefill(e, e->staging + (uint64_t)c * e->pf_rows * rowb, (uint32_t)k, (uint32_t)(pos0 + i0));
 #endif
             if (submit_go(e)) return -1;
