@@ -28,6 +28,10 @@
 #define S27_KMAX 2
 #define S27_ROWS (S27_KMAX + 1)
 #define S27_PEND 16         // the head rests for at most this many tokens before it catches up (rows of E)
+#define S27_T1 78.0f
+#define S27_T2 104.0f
+#define S27_T3 140.0f
+#define S27_D 10.0f
 enum { M27_PRE_E, M27_PRE_H, M27_FC_E, M27_FC_H, M27_ATTN_NORM, M27_MLP_NORM, M27_Q_NORM, M27_K_NORM, M27_QKV, M27_O,
        M27_GU, M27_DOWN, M27_NORM, M27_N };
 #define S27_SLOT_D 8        // e->last[8], [9]: the drafts drawn
@@ -50,6 +54,8 @@ typedef struct {
     uint32_t d[S27_KMAX];        // drafts, as lm_head rows
     int n_d;
     const GpuKernel *k_deltav, *k_convv, *k_convc;
+    int neo;
+    float t_pass[S27_ROWS], t_draft, t_chain;  // wall-clock ms
     float a1, a2;                // drafts kept so far: the first, and the second after the first (running means)
     int rest;                    // the head rests (s27_rest): no head step after passes of one row
     uint32_t pend, pq, pend_max; // pairs it has not had yet: indices pq..pq + pend - 1 (h in Hc rows 1..pend)
@@ -128,6 +134,12 @@ float spec_theta(float t) {
 
 static double s27_now(const Engine* e) { return (double)sceKernelReadTsc() / e->tsc_freq; }
 
+static float s27_clamp(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static void s27_ema(float* ms, double seconds, float lo, float hi) {
+    if (seconds > 0.0) *ms += 0.25f * (s27_clamp((float)(1000.0 * seconds), lo, hi) - *ms);
+}
+
 // The head's memory and weights, once the model is placed (engine_init): its buffers and cache in the engine's block,
 // its weights in either (engine_place_head). Without room, or without what it needs, the engine runs without it.
 static void spec27_setup(Engine* e) {
@@ -188,6 +200,12 @@ static void spec27_setup(Engine* e) {
     s->ready = s->on = 1;
     s->kmax = S27_KMAX;
     s->a1 = 0.6f, s->a2 = 0.5f;
+    s->neo = e->neo;
+    s->t_pass[0] = s->neo ? 60.0f : S27_T1;
+    s->t_pass[1] = s->neo ? 70.0f : S27_T2;
+    s->t_pass[2] = s->neo ? 82.0f : S27_T3;
+    s->t_draft = s->neo ? 6.2f : S27_D;
+    s->t_chain = 3.5f;
     say("MTP head: %u MiB of weights, cache and buffers; drafts from lm_head's first %u rows, up to %d a pass",
         (unsigned)(((e->next - next0) + (e->blk2_next - blk0)) >> 20), s->nd, s->kmax);
     {   // test aid, /data/garlic_mtpcheck.txt = N: the first N drafts' logits against the whole product's
@@ -448,7 +466,9 @@ static int spec27_draft(Engine* e, const uint32_t* toks, uint32_t c, uint32_t h0
         uint32_t d = last[S27_SLOT_D];
         if (d < s->nd && !s27_stop_token(e, engine_token_of(e, d))) s->d[s->n_d++] = d;
     }
-    if (want > 1 && s->n_d == 1) {   // the chained step: (the head's output, the first draft's embedding)
+    double t_chain = s->neo ? s27_now(e) : 0.0;
+    int chained = want > 1 && s->n_d == 1;
+    if (chained) {   // the chained step: (the head's output, the first draft's embedding)
         if (fetch_row(e, engine_token_of(e, s->d[0]), (float*)(uintptr_t)s->E)) return -1;
         begin(e);
         dispatch(e, e->k_copy, args(e, "ppu", s->O + (c - 1) * rowb, s->Hc + rowb, H), H / 256, 256);
@@ -460,7 +480,13 @@ static int spec27_draft(Engine* e, const uint32_t* toks, uint32_t c, uint32_t h0
         if (d < s->nd && !s27_stop_token(e, engine_token_of(e, d))) s->d[s->n_d++] = d;
     }
     s->drafted = 1;
-    s->wall_d += s27_now(e) - t0;
+    double end = s27_now(e);
+    s->wall_d += end - t0;
+    if (s->neo) {
+        // Commits and catch-ups aren't part of the price of one draft.
+        if (c == 1 && !commit && want > 0) s27_ema(&s->t_draft, t_chain - t0, 1.0f, 100.0f);
+        if (chained) s27_ema(&s->t_chain, end - t_chain, 1.0f, 100.0f);
+    }
     return 0;
 }
 
@@ -473,18 +499,25 @@ static int spec27_draft(Engine* e, const uint32_t* toks, uint32_t c, uint32_t h0
 //    * (1 + a1): with a1 0.9, a2 from 0.67; with a1 0.6, from 0.84. Code and reasoning are around there; chat is not.
 //  - No head at all (s27_rest): 1 token for T1 against 1 + a1 for T2 + D, with ~2 ms a cycle outside both: below
 //    a1 = (T2 + D + 2) / (T1 + 2) - 1 = 0.45 one row a pass without the head's step is faster than any draft.
-#define S27_T1 78.0f
-#define S27_T2 104.0f
-#define S27_T3 140.0f
-#define S27_D 10.0f
 #define S27_ONE ((S27_T2 - S27_T1) / (S27_T1 + S27_D))
 #define S27_TWO ((S27_T3 - S27_T2) / (S27_T2 + S27_D))
 #define S27_REST_IN 0.36f    // the head rests below this a1 (under 0.45: a1 is a running mean and wanders, and from
 #define S27_REST_OUT 0.44f   // 0.45 a chat that keeps 0.55 rested too often) until a draft brings it back to this
-static int s27_two_pay(const Spec27* s) { return s->a1 * s->a2 >= S27_TWO * (1.0f + s->a1); }
+static float s27_one(const Spec27* s) {
+    if (!s->neo) return S27_ONE;
+    return s27_clamp((s->t_pass[1] - s->t_pass[0]) / (s->t_pass[0] + s->t_draft), 0.01f, 0.95f);
+}
+
+static float s27_two(const Spec27* s) {
+    if (!s->neo) return S27_TWO;
+    // The second draft needs its own head submission.
+    return s27_clamp((s->t_pass[2] - s->t_pass[1] + s->t_chain) / (s->t_pass[1] + s->t_draft), 0.01f, 0.95f);
+}
+
+static int s27_two_pay(const Spec27* s, float two) { return s->a1 * s->a2 >= two * (1.0f + s->a1); }
 static int s27_check(const Spec27* s, int n_d) {
-    int k = s->a1 >= S27_ONE ? 1 : 0;
-    if (k && n_d > 1 && s27_two_pay(s)) k = 2;
+    int k = s->a1 >= s27_one(s) ? 1 : 0;
+    if (k && n_d > 1 && s27_two_pay(s, s27_two(s))) k = 2;
     return k < n_d ? k : n_d;
 }
 // Drafts to make: two when the second would be checked; else one, and one cycle in four two all the same while a1
@@ -492,7 +525,8 @@ static int s27_check(const Spec27* s, int n_d) {
 // second drafts made and checked after a first one right). The second draft costs ~3.5 ms of the head's step.
 static int s27_want(Spec27* s) {
     if (s->kmax < 1) return 0;
-    if (s->kmax > 1 && (s27_two_pay(s) || (s->a1 >= S27_TWO / (1.0f - S27_TWO) && !(++s->tick & 3)))) return 2;
+    float two = s27_two(s);
+    if (s->kmax > 1 && (s27_two_pay(s, two) || (s->a1 >= two / (1.0f - two) && !(++s->tick & 3)))) return 2;
     return 1;
 }
 // Whether the head rests after this pass. While it rests it gets its pairs (and makes a draft) every pend_max tokens,
@@ -502,7 +536,12 @@ static int s27_want(Spec27* s) {
 // of the time, where drafts made every token were slower than none.)
 static int s27_rest(Spec27* s) {
     if (s->kmax < 1) return s->rest = 0;   // (kmax 0: the head follows every token, never drafting)
-    if (s->rest ? s->a1 >= S27_REST_OUT : s->a1 < S27_REST_IN) s->rest = !s->rest;
+    float in = S27_REST_IN, out = S27_REST_OUT;
+    if (s->neo) {
+        out = s27_clamp((s->t_pass[1] + s->t_draft + 2.0f) / (s->t_pass[0] + 2.0f) - 1.0f, 0.12f, 0.44f);
+        in = out - 0.08f;
+    }
+    if (s->rest ? s->a1 >= out : s->a1 < in) s->rest = !s->rest;
     return s->rest;
 }
 
@@ -540,7 +579,9 @@ int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32
     spec27_rows(e, (uint32_t)K + 1, (uint32_t)pos, inv_temp, seed, m);
     if (submit_go(e) || submit_wait(e)) return -1;
     s->gpu_v += e->last_gpu_seconds;
-    s->wall_v += s27_now(e) - t0;
+    double elapsed = s27_now(e) - t0;
+    s->wall_v += elapsed;
+    if (s->neo) s27_ema(&s->t_pass[K], elapsed, 5.0f, 500.0f);
     volatile uint32_t* last = (volatile uint32_t*)(uintptr_t)e->last;
     uint32_t r[S27_ROWS];
     for (int i = 0; i <= K; i++) r[i] = last[i];
