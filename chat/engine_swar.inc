@@ -65,12 +65,23 @@ static void swar_chunk(Engine* e, const Tensor* t, uint64_t w, int v, uint32_t c
     const GpuKernel* k = c == 8 ? (t->fmt == 8 ? e->k_swar38 : e->k_swar8)[v]
                                 : (t->fmt == 8 ? e->k_swar3 : e->k_swar)[c - 1][v];
     uint64_t y = Y + (uint64_t)t0 * t->rows * 4;
-    dispatch(e, k,
-             args(e, "ppppppuuup", w, w + t->scales, e->x8 + (uint64_t)t0 * t->cols * 4, e->dx8 + (uint64_t)t0 * nb * 4,
-                  e->init8 + (uint64_t)t0 * nb * 4, S > 1 ? e->yp : y, t->cols, t->rows, acc, gate),
-             t->rows / 128 * S, 64 * (c == 8 ? swar8_waves[v] : swar_waves[v]));
-    if (S > 1)
+    // Split-K chunks write their parts to the one scratch yp and sum_split reads them, so they keep their barriers
+    // (and the next chunk's parts may not overwrite yp before sum_split ran). A whole-rate chunk writes only its own
+    // rows of Y, disjoint from every other chunk's: no barrier between them, one at the end of swar_groups.
+    if (S > 1) {
+        dispatch(e, k,
+                 args(e, "ppppppuuup", w, w + t->scales, e->x8 + (uint64_t)t0 * t->cols * 4,
+                      e->dx8 + (uint64_t)t0 * nb * 4, e->init8 + (uint64_t)t0 * nb * 4, e->yp, t->cols, t->rows, acc,
+                      gate),
+                 t->rows / 128 * S, 64 * (c == 8 ? swar8_waves[v] : swar_waves[v]));
         dispatch(e, e->k_sumsplit, args(e, "ppuuup", e->yp, y, c * t->rows, S, acc, gate), (c * t->rows + 255) / 256, 256);
+    } else {
+        dispatch_nobarrier(e, k,
+                           args(e, "ppppppuuup", w, w + t->scales, e->x8 + (uint64_t)t0 * t->cols * 4,
+                                e->dx8 + (uint64_t)t0 * nb * 4, e->init8 + (uint64_t)t0 * nb * 4, y, t->cols, t->rows,
+                                acc, gate),
+                           t->rows / 128 * S, 64 * (c == 8 ? swar8_waves[v] : swar_waves[v]));
+    }
 }
 
 // The n rows whose int8 form is in x8 / dx8 / init8: groups of 8 while 8 are left (when the shape has an 8-token
@@ -84,6 +95,7 @@ static void swar_groups(Engine* e, const Tensor* t, uint64_t w, uint32_t n, uint
         uint32_t c = n - t0 < 4 ? n - t0 : 4;
         swar_chunk(e, t, w, swar_variant(e, t, c), c, t0, Y, acc, gate);
     }
+    dispatch_barrier(e);   // one for all the chunks: whatever reads Y next needs every one of them done
 }
 
 static void swar_mm(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc, uint64_t gate) {

@@ -65,12 +65,25 @@ typedef struct {
 } Disp;
 static Disp dlog[64], cur;
 static int ndisp;
-static void dispatch(Engine* e, const GpuKernel* k, uint64_t a, uint32_t g, uint32_t t) {
-    (void)e, (void)a, (void)t;
+static int nbarrier;   // the barriers: one after a barriered dispatch, or one for a run of independent chunks
+static void dispatch_one(const GpuKernel* k, uint32_t g) {
     if (ndisp == 64) return;
     dlog[ndisp] = cur;
     snprintf(dlog[ndisp].k, sizeof(dlog[ndisp].k), "%s", k ? k->name : "(none)");
     dlog[ndisp++].groups = g;
+}
+static void dispatch(Engine* e, const GpuKernel* k, uint64_t a, uint32_t g, uint32_t t) {
+    (void)e, (void)a, (void)t;
+    dispatch_one(k, g);
+    nbarrier++;
+}
+static void dispatch_nobarrier(Engine* e, const GpuKernel* k, uint64_t a, uint32_t g, uint32_t t) {
+    (void)e, (void)a, (void)t;
+    dispatch_one(k, g);
+}
+static void dispatch_barrier(Engine* e) {
+    (void)e;
+    nbarrier++;
 }
 static uint64_t test_args(const char* spec, ...) {
     va_list ap;

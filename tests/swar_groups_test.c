@@ -51,12 +51,25 @@ typedef struct {
 static Disp dlog[64];
 static uint64_t cur[12];
 static int ndisp;
+static int nbarrier;   // barriers emitted (one after every barriered dispatch, one for a run of independent ones)
 static void dispatch(Engine* e, const GpuKernel* k, uint64_t a, uint32_t g, uint32_t t) {
     (void)e, (void)a;
     if (ndisp == 64) return;
     memcpy(dlog[ndisp].v, cur, sizeof(cur));
     snprintf(dlog[ndisp].k, sizeof(dlog[ndisp].k), "%s", k ? k->name : "(none)");
     dlog[ndisp].groups = g, dlog[ndisp++].threads = t;
+    nbarrier++;
+}
+static void dispatch_nobarrier(Engine* e, const GpuKernel* k, uint64_t a, uint32_t g, uint32_t t) {
+    (void)e, (void)a;
+    if (ndisp == 64) return;
+    memcpy(dlog[ndisp].v, cur, sizeof(cur));
+    snprintf(dlog[ndisp].k, sizeof(dlog[ndisp].k), "%s", k ? k->name : "(none)");
+    dlog[ndisp].groups = g, dlog[ndisp++].threads = t;
+}
+static void dispatch_barrier(Engine* e) {
+    (void)e;
+    nbarrier++;
 }
 static uint64_t test_args(const char* spec, ...) {
     va_list ap;
@@ -117,7 +130,7 @@ static int setup(int on) {
         memcpy(E.swar_tab[k].v, tab[k].v, 4);
         E.swar_tab[k].v8 = tab[k].v8;
     }
-    ndisp = 0;
+    ndisp = 0, nbarrier = 0;
     return n8;
 }
 
@@ -181,6 +194,7 @@ int main(int argc, char** argv) {
     swar_mm(&E, DOWN, 0x900000000ull, Y0, 32, 1, 0);
     CHECK(ndisp == 5 && !strcmp(dlog[0].k, "quant_x8") && dlog[0].v[0] == 0x900000000ull && dlog[0].v[4] == 32 * 384);
     for (int g = 0; g < 4; g++) CHECK(is_mv(1 + g, "swar_mv8_w8_r4", DOWN, 8 * g, yrow(DOWN, 8 * g), 32, 512, 1, 0));
+    CHECK(nbarrier == 2);   // quant_x8's, then one for all four chunks (they write disjoint rows)
 
     // 13 rows: 8, then 4 with s2 (parts in yp, sum_split adds 4 rows), then 1 with w8
     setup(1);
@@ -203,6 +217,7 @@ int main(int argc, char** argv) {
     CHECK(ndisp == 3 && dlog[0].v[5] == GATE);
     CHECK(is_mv(1, "swar_mv8_w8_s2", DIN, 0, YP, 97 * 2, 512, 1, GATE));
     CHECK(is_sum(2, Y0, 8 * 12416, 2, 1, GATE));
+    CHECK(nbarrier == 4);   // split-K shares yp between the product and sum_split: every barrier stays
 
     // q3s gate+up, 16 rows: 2 reads with swar3 w4_r2 (4 waves)
     setup(1);
