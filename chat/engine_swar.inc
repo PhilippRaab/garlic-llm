@@ -5,8 +5,7 @@
 // Y[t] (+)= W X[t] for n rows of X (row-major, cols floats each) into Y rows of t->rows: the activations go to int8
 // per block of 32 once (quant_x8), then the weights are read once per group of 16, 8, or up to 4 rows, with variants
 // swar_tune found fastest for this shape and count (split-K ones add their parts with sum_split).
-// Every token's sums keep the order of spec.h's kernel of the
-// same waves and split, so a token's bits depend on the variant, not on how many tokens share the read.
+// A batch can also use swar_gemm.h's 2D tiles; it has its own K reduction order.
 // gate (0 = none): a GPU word; when it is not 0 the kernels do nothing (the draft chain after it stopped).
 static const uint32_t swar_waves[5] = {4, 8, 16, 8, 8}, swar_split[5] = {1, 1, 1, 2, 4};
 
@@ -46,6 +45,26 @@ static int swar16_kernels(Engine* e, int on) {
         n += (e->k_swar316[v] = on ? kernel_opt(e, nm) : NULL) != NULL;
     }
     return n;
+}
+
+static int swar_gemm_kernels(Engine* e, int on) {
+    e->k_swar_gemm = on ? kernel_opt(e, "swar_gemm16_q4s") : NULL;
+    e->k_swar3_gemm = on ? kernel_opt(e, "swar_gemm16_q3s") : NULL;
+    return (e->k_swar_gemm != NULL) + (e->k_swar3_gemm != NULL);
+}
+
+static const GpuKernel* swar_gemm_kernel(Engine* e, const Tensor* t) {
+    if (t->rows % 128 || t->cols % 64) return NULL;
+    return t->fmt == 8 ? e->k_swar3_gemm : t->fmt == 6 ? e->k_swar_gemm : NULL;
+}
+
+static int swar_gemm_size(uint32_t n) { return n >= 64 ? 2 : n >= 32 ? 1 : 0; }
+
+static void swar_gemm_dispatch(Engine* e, const GpuKernel* k, const Tensor* t, uint64_t w, uint32_t n,
+                               uint64_t y, uint32_t acc, uint64_t gate) {
+    dispatch_nobarrier(e, k, args(e, "ppppppuuup", w, w + t->scales, e->x8, e->dx8, e->init8, y, t->cols, t->rows,
+                                  acc, gate),
+                       (t->rows / 128) * (n / 16), 256);
 }
 
 static int swar_variant(Engine* e, const Tensor* t, uint32_t n) {
@@ -100,10 +119,9 @@ static void swar_chunk(Engine* e, const Tensor* t, uint64_t w, int v, uint32_t c
     }
 }
 
-// The n rows whose int8 form is in x8 / dx8 / init8: use tuned groups of 16 and 8 where possible, then up to 4.
-static void swar_groups(Engine* e, const Tensor* t, uint64_t w, uint32_t n, uint64_t Y, uint32_t acc, uint64_t gate) {
-    uint32_t t0 = 0;
-    int v16 = n >= 16 ? swar_variant_wide(e, t, 16) : -1;
+static void swar_strip_groups(Engine* e, const Tensor* t, uint64_t w, uint32_t t0, uint32_t n, uint64_t Y,
+                              uint32_t acc, uint64_t gate) {
+    int v16 = n - t0 >= 16 ? swar_variant_wide(e, t, 16) : -1;
     if (v16 >= 0)
         for (; n - t0 >= 16; t0 += 16) swar_chunk(e, t, w, v16, 16, t0, Y, acc, gate);
     int v8 = n - t0 >= 8 ? swar_variant_wide(e, t, 8) : -1;
@@ -113,6 +131,24 @@ static void swar_groups(Engine* e, const Tensor* t, uint64_t w, uint32_t n, uint
         uint32_t c = n - t0 < 4 ? n - t0 : 4;
         swar_chunk(e, t, w, swar_variant(e, t, c), c, t0, Y, acc, gate);
     }
+}
+
+// A tiled prefix only at a winning batch size; the tail uses the existing strip kernels.
+static void swar_groups(Engine* e, const Tensor* t, uint64_t w, uint32_t n, uint64_t Y, uint32_t acc, uint64_t gate) {
+    uint32_t t0 = 0;
+    const GpuKernel* kg = n >= 16 && swar_fixed < 0 ? swar_gemm_kernel(e, t) : NULL;
+    if (kg) {
+        int s = swar_gemm_size(n);
+        for (int i = 0; i < e->swar_n; i++)
+            if (e->swar_tab[i].rows == t->rows && e->swar_tab[i].cols == t->cols && e->swar_tab[i].fmt == t->fmt) {
+                if (e->swar_tab[i].gemm & (1u << s)) {
+                    t0 = 16u << s;
+                    swar_gemm_dispatch(e, kg, t, w, t0, Y, acc, gate);
+                }
+                break;
+            }
+    }
+    swar_strip_groups(e, t, w, t0, n, Y, acc, gate);
     dispatch_barrier(e);   // one for all the chunks: whatever reads Y next needs every one of them done
 }
 
