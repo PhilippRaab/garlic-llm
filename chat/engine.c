@@ -132,13 +132,24 @@ static void fail(Engine* e, const char* fmt, ...) {
 // path its index names (in /data). The first one that exists; path (129 bytes or more) is rewritten in place.
 static void weights_locate(char* path) {
     const char* base = strrchr(path, '/');
+    const char* name = base ? base + 1 : path;
     char in_pkg[129];
-    snprintf(in_pkg, sizeof(in_pkg), "/app0/models/%s", base ? base + 1 : path);
+    snprintf(in_pkg, sizeof(in_pkg), "/app0/models/%s", name);
     int f = open(in_pkg, O_RDONLY);
     if (f >= 0) {
         close(f);
         strcpy(path, in_pkg);
     }
+#ifdef GARLIC_ORNITH_DUAL
+    else {
+        snprintf(in_pkg, sizeof(in_pkg), "/data/ornith_dual_models/%s", name);
+        f = open(in_pkg, O_RDONLY);
+        if (f >= 0) {
+            close(f);
+            strcpy(path, in_pkg);
+        }
+    }
+#endif
     say("weights: %s", path);
 }
 
@@ -265,6 +276,23 @@ static const GpuKernel* prefill_wy_kernel(const Engine* e) {
     return e->state8 ? e->k_deltar_wy_q8 : e->state16 ? e->k_deltar_wy_h : e->k_deltar_wy;
 }
 
+static uint8_t* read_kernel_blob(const Engine* e, const char* dir, const char* name, size_t* size, char* out,
+                                 size_t out_sz) {
+#ifdef GARLIC_ORNITH_DUAL
+    snprintf(out, out_sz, "/data/ornith_dual_models/%s%s", e->t27 ? "27b/" : "", name);
+    uint8_t* ov = read_file(out, size);
+    if (ov && !memcmp(ov, "PKRN", 4)) {
+        say("kernels override: %s", out);
+        return ov;
+    }
+    free(ov);
+#else
+    (void)e;
+#endif
+    snprintf(out, out_sz, "%s/%s", dir, name);
+    return read_file(out, size);
+}
+
 static int load_kernels(Engine* e, const char* dir) {
     char path[256];
     size_t size;
@@ -274,8 +302,7 @@ static int load_kernels(Engine* e, const char* dir) {
     // laid out for 4 cache blocks (pc/export_kernels_27b.py --blocks=4). Else, or without that file, kernels.bin.
     if (e->t27 && e->ext_recs && eng_ext_addr && eng_ext_size >= (384ull << 20) &&
         (!eng_ctx_max || eng_ctx_max >= 4 * 8192) && t27_ext_present(e)) {
-        snprintf(path, sizeof(path), "%s/kernels32.bin", dir);
-        d = read_file(path, &size);
+        d = read_kernel_blob(e, dir, "kernels32.bin", &size, path, sizeof(path));
         if (d && memcmp(d, "PKRN", 4)) free(d), d = NULL;
         say("27B: %s", d ? "kernels32.bin (the attention laid out for 32K)" : "no kernels32.bin: 16K at most");
     }
@@ -284,15 +311,11 @@ static int load_kernels(Engine* e, const char* dir) {
     // --blocks=8). Else, or without that file, kernels.bin.
     if (engine_is_9b(e) && eng_ext_addr && eng_ext_size >= (SPREAD_64K_MIB << 20) &&
         (!eng_ctx_max || eng_ctx_max >= 8 * 8192)) {
-        snprintf(path, sizeof(path), "%s/kernels64.bin", dir);
-        d = read_file(path, &size);
+        d = read_kernel_blob(e, dir, "kernels64.bin", &size, path, sizeof(path));
         if (d && memcmp(d, "PKRN", 4)) free(d), d = NULL;
         say("second block: %s", d ? "kernels64.bin (the attention laid out for 64K)" : "no kernels64.bin: 32K at most");
     }
-    if (!d) {
-        snprintf(path, sizeof(path), "%s/kernels.bin", dir);
-        d = read_file(path, &size);
-    }
+    if (!d) d = read_kernel_blob(e, dir, "kernels.bin", &size, path, sizeof(path));
     if (!d || memcmp(d, "PKRN", 4)) {
         fail(e, "cannot read %s", path);
         return -1;
