@@ -121,6 +121,9 @@ static inline float atq_wmax(local float* red, float x) {
 ATQ_KERNEL(attn_tq_r1h4, 1, 4, 4, 4)   // Qwen3.5-9B (4 q heads per kv head): one row,
 ATQ_KERNEL(attn_tq_r2h4, 2, 4, 4, 4)   // two,
 ATQ_KERNEL(attn_tq_r3h4, 3, 4, 4, 4)   // the three rows of a verification
+#ifdef ATQ_9B_WIDE
+ATQ_KERNEL(attn_tq_r4h4, 4, 4, 4, 4)
+#endif
 ATQ_KERNEL(attn_tq_r1h6, 1, 6, 4, 4)   // the 27B (6 q heads per kv head): one row,
 ATQ_KERNEL(attn_tq_r2h6, 2, 6, 4, 4)   // two,
 ATQ_KERNEL(attn_tq_r3h3, 3, 3, 4, 4)   // three rows, half the heads per wave

@@ -17,7 +17,7 @@ if __name__ == "__main__":
     out = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--out=")), None)
     final = Path(out) if out else HERE.parent / "chat" / "assets_9b"
     final.mkdir(parents=True, exist_ok=True)
-    export_chat.CLANG = export_chat.CLANG + ["-DDELTA_SPLIT_ROWS"]
+    export_chat.CLANG = export_chat.CLANG + ["-DDELTA_SPLIT_ROWS", "-DATQ_9B_WIDE"]
     if "--blocks=8" in sys.argv:   # (made in a folder of its own, kept as kernels64.bin)
         import tempfile
         with tempfile.TemporaryDirectory() as td:

@@ -53,6 +53,7 @@ static float group_max(local float* red, float v) {
 #define ATT_BLOCK 64
 #define GQ_MAX 4
 #define ATQ_WINDOW_KERNELS
+#define ATQ_9B_WIDE
 #include "attn_tq.h"
 """
 
@@ -453,6 +454,7 @@ def main():
     for pos in [0, 63, 500, 8191, 9000] + ([] if quick else [16380]):
         for nrows in (1, 2, 3):
             cases.append((24, 4, nrows, pos))
+    cases += [(16, 4, 13, 8190), (16, 4, 64, 4459)]
     if not quick:
         cases += [(16, 4, 4, 1000), (16, 4, 7, 2000), (16, 4, 16, 4000), (24, 4, 5, 3000)]   # prompt batches
         cases += [(16, 4, 8, 8188), (16, 4, 32, 8176), (16, 4, 32, 16368), (16, 4, 4, 24574),
@@ -499,6 +501,13 @@ def main():
         ok(en < 2e-5, f"new within float rounding of the reference ({line})")
         if eo is not None:
             ok(en <= max(3 * eo, 2e-6), f"new no further from the reference than the old kernels ({line})")
+        if gq == 4 and nrows in (13, 64):
+            tw, cw = run_new(dv, qbuf, kb, vb, split, part, out_new, pos, nrows, n_heads, n_kv,
+                             scale, nr_nh=(4, 4))
+            wide = dv.read(out_new, (nrows, n_heads, D))
+            ew = rel_err(wide, ref)
+            print(f"r4h4 rows {nrows} pos {pos}: tpc {tw} nch {cw}, error {ew:.2e}")
+            ok(np.all(np.isfinite(wide)) and ew < 2e-5, "r4h4 matches the float64 reference")
         # the chunking must not matter: other numbers of waves give the same within rounding
         if pos in (4459, 29725, 9000) and nrows == 3 and n_heads == 16:
             for target in (36, 72, 288, 1000):
