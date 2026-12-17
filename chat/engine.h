@@ -250,7 +250,7 @@ typedef struct {
     struct { uint32_t fmt, rows, cols, r[2]; const GpuKernel* k[2]; } pf_mm[8];
     int pf_nmm;
     uint64_t x, xn, attn, hmlp, qkv, lin, o, gu, down, logits, last, history;
-    GpuKernel k[200];             // the kernels of kernels.bin
+    GpuKernel k[256];             // the kernels of kernels.bin
     int nk;
     const GpuKernel *k_embed, *k_rmsnorm, *k_qk, *k_attn, *k_attn_comb, *k_silu, *k_add, *k_mv, *k_sample;
     const GpuKernel *k_sig, *k_conv, *k_delta;   // Qwen3.5 only
