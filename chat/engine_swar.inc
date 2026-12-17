@@ -125,16 +125,25 @@ static int swar_variant_wide(Engine* e, const Tensor* t, uint32_t n) {
     return -1;
 }
 
-// c tokens from row t0 (c = 1..4 with a variant of spec.h's, or 8/16 with one of swar8.h's). A split-K variant needs its
-// parts in yp: 16 rows of the tallest matrix up to SWAR_SPLIT_ROWS; else the plain 8 waves.
+// c tokens from row t0 (c = 1..6 with a variant of spec.h's, or 8/16 with one of swar8.h's). A split-K variant needs its
+// parts in yp: enough floats for S * c * rows up to yp_cap; else the plain 8 waves.
+static inline int swar_has_n(const Engine* e, const Tensor* t, uint32_t c) {
+    if (c < 1 || c > 6) return 0;
+    const GpuKernel* const* row = (t->fmt == 8 ? e->k_swar3 : e->k_swar)[c - 1];
+    for (int v = 0; v < SWAR_NV; v++)
+        if (row[v]) return 1;
+    return 0;
+}
+
 static void swar_chunk(Engine* e, const Tensor* t, uint64_t w, int v, uint32_t c, uint32_t t0, uint64_t Y,
                        uint32_t acc, uint64_t gate) {
     uint32_t nb = t->cols / 32, S = c == 16 ? 1 : c == 8 ? swar8_split[v] : swar_split[v];
-    if (S > 1 && (t->rows > e->yp_rows || S * c > 16)) S = 1, v = c == 8 ? 0 : 1;
+    uint64_t yp_cap = e->yp_floats ? e->yp_floats : 16ull * e->yp_rows;
+    if (S > 1 && (t->rows > e->yp_rows || (uint64_t)S * c * t->rows > yp_cap)) S = 1, v = c == 8 ? 0 : 1;
     const GpuKernel* k = c == 16 ? (t->fmt == 8 ? e->k_swar316 : e->k_swar16)[v]
                        : c == 8 ? (t->fmt == 8 ? e->k_swar38 : e->k_swar8)[v]
                                 : (t->fmt == 8 ? e->k_swar3 : e->k_swar)[c - 1][v];
-    if (!k && c <= 4) v = 1, S = 1, k = (t->fmt == 8 ? e->k_swar3 : e->k_swar)[c - 1][1];
+    if (!k && c <= 6) v = 1, S = 1, k = (t->fmt == 8 ? e->k_swar3 : e->k_swar)[c - 1][1];
     uint32_t waves = c == 16 ? swar16_waves[v] : c == 8 ? swar8_waves[v] : swar_waves[v];
     uint64_t y = Y + (uint64_t)t0 * t->rows * 4;
     // Split-K chunks write their parts to the one scratch yp and sum_split reads them, so they keep their barriers
@@ -164,9 +173,12 @@ static void swar_strip_groups(Engine* e, const Tensor* t, uint64_t w, uint32_t t
     int v8 = n - t0 >= 8 ? swar_variant_wide(e, t, 8) : -1;
     if (v8 >= 0)
         for (; n - t0 >= 8; t0 += 8) swar_chunk(e, t, w, v8, 8, t0, Y, acc, gate);
-    for (; t0 < n; t0 += 4) {
-        uint32_t c = n - t0 < 4 ? n - t0 : 4;
+    while (t0 < n) {
+        uint32_t rem = n - t0;
+        uint32_t c = rem > 6 ? 4 : rem;
+        if (c > 4 && (swar_fixed >= 0 || !swar_has_n(e, t, c))) c = 4;
         swar_chunk(e, t, w, swar_variant(e, t, c), c, t0, Y, acc, gate);
+        t0 += c;
     }
 }
 

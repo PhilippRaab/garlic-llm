@@ -67,6 +67,24 @@ static __attribute__((unused)) void rows_drop(Engine* e) {
     e->row_nd = e->row_nx = 0, e->row_nd_ok = 0, e->rowtab = 0;
 }
 
+// Fit the resident table into `max_rows` slots (dropping draft slots if keep_nd == 0), updating row_slot.
+static __attribute__((unused)) void rows_fit(Engine* e, int keep_nd, uint32_t max_rows) {
+    if (!e->row_slot) return;
+    uint32_t nd = keep_nd ? e->row_nd : 0;
+    if (max_rows <= nd) {
+        rows_drop(e);
+        return;
+    }
+    uint32_t nx = max_rows - nd;
+    if (nx > e->row_nx) nx = e->row_nx;
+    for (uint32_t i = nx; i < e->row_nx; i++) e->row_slot[e->row_extra[i]] = 0xFFFF;
+    if (!keep_nd && e->row_nd) {
+        for (uint32_t i = 0; i < nx; i++) e->row_slot[e->row_extra[i]] = (uint16_t)i;
+        e->row_nd = 0;
+    }
+    e->row_nx = nx;
+}
+
 // The table's slot of a token's row, -1 when the row is not there (or not read yet)
 static __attribute__((unused)) int32_t rows_slot(const Engine* e, uint32_t tok) {
     if (!e->rowtab || !e->row_slot || tok >= e->t[0].rows) return -1;
