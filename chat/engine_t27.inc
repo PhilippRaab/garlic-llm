@@ -225,6 +225,14 @@ static int t27_kernels(Engine* e) {
             e->error[0] = 0;
             for (int i = 0; i < 3; i++) e->k_tl4x[i] = all ? k[i] : NULL;
             e->k_tl4pg[0] = all ? k[3] : NULL, e->k_tl4pg[1] = all ? k[4] : NULL;
+            static const char* x4n[3] = {"tmv_t13_n1_w4_r1_x_s4", "tmv_t13_n2_w4_r1_x_s4", "tmv_t13_n3_w4_r1_x_s4"};
+            static const char* pgn[2][2] = {
+                {"tmv_t13_n2_w8_r1_pg_s4", "tmv_t13_n2_w4_r1_pg_s4"},
+                {"tmv_t13_n3_w8_r1_pg_s4", "tmv_t13_n3_w4_r1_pg_s4"},
+            };
+            for (int i = 0; i < 3; i++) e->k_tl4x4[i] = all ? kernel_opt(e, x4n[i]) : NULL;
+            for (int i = 0; i < 2; i++)
+                for (int j = 0; j < 2; j++) e->k_tl4pg2[i][j] = all ? kernel_opt(e, pgn[i][j]) : NULL;
             e->k_tl4m[0] = m4 ? m6 : NULL, e->k_tl4m[1] = m4;
             e->k_tl4m8[0] = e->neo && m4 ? kernel_opt(e, "tmv_t13_n8_w8_r1_c1_s4") : NULL;
             e->k_tl4m8[1] = e->neo && m4 ? kernel_opt(e, "tmv_t13_n8_w8_r2_c1_s4") : NULL;
@@ -314,6 +322,46 @@ static uint64_t t27_yp27_bytes(const Engine* e) {
     return (uint64_t)T27_MAX_SPLIT * nt * ld * sizeof(float);
 }
 
+static const char* const t27_vnames[T27_NV] = {"w8_x", "w4_x", "w8_pg", "w4_pg"};
+static const uint32_t t27_vwaves[T27_NV] = {8, 4, 8, 4};
+
+static const GpuKernel* t27_decode_kernel(const Engine* e, uint32_t nt, int v) {
+    if (nt < 1 || nt > 3 || v < 0 || v >= T27_NV) return NULL;
+    if (v == 0) return e->k_tl4x[nt - 1];
+    if (v == 1) return e->k_tl4x4[nt - 1];
+    if (nt == 1) return e->k_tl4pg[v - 2];
+    return e->k_tl4pg2[nt - 2][v - 2];
+}
+
+// Whether `split` is valid for fmt 20 decode of `nt` (1..3) tokens on (K, ldy) with `groups_k` row groups.
+static int t27_split_ok(const Engine* e, uint32_t K, uint32_t nt, uint32_t ldy, uint32_t groups_k, uint32_t split) {
+    if (split < 1 || split > T27_MAX_SPLIT) return 0;
+    if (split == 1) return 1;
+    uint32_t cblk = nt == 1 ? 4 : 2, nch = (K >> 7) / cblk;
+    if ((K & 127u) || ((K >> 7) % cblk) || split > nch) return 0;
+    uint64_t yp_cap = e->yp27_bytes ? e->yp27_bytes : t27_yp27_bytes(e);
+    if ((uint64_t)split * nt * ldy * sizeof(float) > yp_cap) return 0;
+    if (groups_k * split > 512) return 0;
+    return 1;
+}
+
+// Look up a tuned decode (variant, split) for fmt 20 shape (rows, cols) and nt in 1..3.
+static int t27_tuned(const Engine* e, uint32_t rows, uint32_t cols, uint32_t nt, int* out_v, uint32_t* out_split) {
+    if (nt < 1 || nt > 3) return 0;
+    for (int i = 0; i < e->t27_n; i++) {
+        if (e->t27_tab[i].rows == rows && e->t27_tab[i].cols == cols) {
+            uint8_t s = e->t27_tab[i].split[nt - 1], v = e->t27_tab[i].v[nt - 1];
+            if (s >= 1 && s <= T27_MAX_SPLIT && t27_decode_kernel(e, nt, v)) {
+                *out_v = v;
+                *out_split = s;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
 // Take the largest supported group up to g (8, 6 or 4), without leaving a lone token.
 static uint32_t t27_take(uint32_t m, uint32_t g) {
     if (m <= 3) return m;
@@ -375,15 +423,25 @@ static void t27_tl4r_f(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t
         nt = t0 < paired ? t27_take(paired - t0, g) : n - t0 < 3 ? n - t0 : 3;
         uint64_t y = Y + (uint64_t)t0 * ldy * 4;
         const GpuKernel* k = nt > 3 ? NULL : f32 ? e->k_tl4f[t->fmt - 16][nt - 1] : e->k_tl4[t->fmt - 16][nt - 1];
+        uint32_t split = base_split;
         if (!f32 && t->fmt == 20 && e->k_tl4x[0]) {
+            int tv = 0;
+            uint32_t ts = 0;
             if (nt == 6) k = e->k_tl4m[0], waves = 16;
             else if (nt == 4) k = e->k_tl4m[1];
-            else if (nt > 1) k = e->k_tl4x[nt - 1];
+            else if (n <= 3 && t27_tuned(e, R, K, nt, &tv, &ts)) {
+                k = t27_decode_kernel(e, nt, tv);
+                waves = t27_vwaves[tv];
+                split = ts;
+            } else if (nt > 1) k = e->k_tl4x[nt - 1];
             else if (base_split >= 3 || (base_split == 2 && R < 16000)) k = e->k_tl4pg[1], waves = 4;   // (and qkv)
             else k = e->k_tl4pg[0];
         }
         uint32_t per_k = 64 * waves * rpl, groups_k = (ntiles * 64 + per_k - 1) / per_k;
-        uint32_t split = base_split;
+        if (split > 1 && n <= 3) {
+            uint64_t yp_cap = e->yp27_bytes ? e->yp27_bytes : t27_yp27_bytes(e);
+            if ((uint64_t)split * nt * ldy * sizeof(float) > yp_cap) split = 1;
+        }
         // Split chunks write their parts to the one scratch yp27 and tern_sum reads them, so they keep their
         // barriers (and the next chunk's parts may not overwrite yp27 before tern_sum ran). A split of 1 writes
         // only the chunk's own rows of Y, disjoint from every other chunk's: no barrier between the chunks, one

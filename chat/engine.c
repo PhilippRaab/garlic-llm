@@ -67,7 +67,8 @@ int eng_lean;
 void say(const char* fmt, ...);   // main.c
 static void mm_tune(Engine* e);   // (after engine_run)
 static void swar_tune(Engine* e);
-static uint64_t pf_a_floats, pf_h_floats;   // sizes of the batched prompt's buffers (swar_tune uses them)
+static void t27_tune(Engine* e);
+static uint64_t pf_a_floats, pf_h_floats;   // sizes of the batched prompt's buffers (swar_tune / t27_tune use them)
 #ifdef GARLIC_SPEC
 // speculative decoding with the MTP head (engine_spec.inc or, the 27B, engine_spec27.inc; at the end)
 int spec_active(const Engine* e);
@@ -350,17 +351,18 @@ static int load_kernels(Engine* e, const char* dir) {
     }
     e->k_copy = kernel(e, "copy_f32");   // (all models: "Pensar" copies the DeltaNet state with it)
     if (e->swar) {   // q4s weights: the SWAR kernels of shaders/spec.h
-        static const char* var[5] = {"w4", "w8", "w16", "w8_s2", "w8_s4"};
+        static const char* var[SWAR_NV] = {"w4", "w8", "w16", "w8_s2", "w8_s4", "w4_s2", "w4_s4", "w4_o6", "w8_o6"};
         e->k_qx8 = kernel(e, "quant_x8");
         e->k_sumsplit = kernel(e, "sum_split");
         if (!e->k_qx8 || !e->k_sumsplit) return -1;
         for (int n = 0; n < 4; n++)
-            for (int v = 0; v < 5; v++) {
+            for (int v = 0; v < SWAR_NV; v++) {
                 char nm[32];
                 snprintf(nm, sizeof(nm), "swar_mv%d_%s", n + 1, var[v]);
-                if (!(e->k_swar[n][v] = kernel(e, nm))) return -1;
+                e->k_swar[n][v] = v < 5 ? kernel(e, nm) : kernel_opt(e, nm);
+                if (v < 5 && !e->k_swar[n][v]) return -1;
                 snprintf(nm, sizeof(nm), "swar3_mv%d_%s", n + 1, var[v]);
-                e->k_swar3[n][v] = kernel(e, nm);   // (q3s: only needed if the model has such matrices)
+                e->k_swar3[n][v] = kernel_opt(e, nm);   // (q3s: only needed if the model has such matrices)
             }
         e->error[0] = 0;
         // 8 or 16 tokens a read of the weights when kernels.bin has them; /data/garlic_lotes.txt = 0: the
@@ -770,7 +772,8 @@ layout:;   // (again from here with 16K when 32K leaves too little)
             e->qxs = gpu_alloc(e, (uint64_t)nr * mc / 128 * 4);
             e->tl4_pat = gpu_alloc(e, 81 * 4 * 4);
             e->had_bits = gpu_alloc(e, (28672 + 4 * 32) / 8 + 256);
-            e->yp27 = gpu_alloc(e, t27_yp27_bytes(e));
+            e->yp27_bytes = t27_yp27_bytes(e);
+            e->yp27 = gpu_alloc(e, e->yp27_bytes);
         }
     }
     // (spread) the resident embedding rows: the MTP head's draft rows and the extra ones. At 64K the head's table
@@ -913,6 +916,7 @@ layout:;   // (again from here with 16K when 32K leaves too little)
     if (e->t27 && t27_setup(e)) return -1;
     mm_tune(e);   // the batched prompt's product kernels, fastest per shape
     swar_tune(e);
+    t27_tune(e);
     engine_reset(e);
     return 0;
 }
@@ -2161,7 +2165,7 @@ static int swar_tune_gemm(Engine* e, const Tensor* t, uint64_t w, const GpuKerne
 // t: the shape (rows may be the first rows of a tensor: the draft's 32K rows of lm_head), w its weights. A shape too
 // tall for the test buffers (4 or 8 rows of output in pf_a: lm_head) is timed on its first rows.
 static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
-    static const char* names[5] = {"w4", "w8", "w16", "s2", "s4"};
+    static const char* names[SWAR_NV] = {"w4", "w8", "w16", "s2", "s4", "w4_s2", "w4_s4", "w4_o6", "w8_o6"};
     Tensor t = *shape;
     for (int i = 0; i < e->swar_n; i++)
         if (e->swar_tab[i].rows == t.rows && e->swar_tab[i].cols == t.cols && e->swar_tab[i].fmt == t.fmt) return;
@@ -2193,7 +2197,7 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
     for (uint32_t k = 0; k < xr * t.cols; k++) X[k] = (float)(((k * 2654435761u) >> 16) & 1023) / 512.0f - 1.0f;
     __asm__ volatile("sfence" ::: "memory");
     double best4 = 0;
-    char line[768];
+    char line[1536];
     int o = snprintf(line, sizeof(line), "swar tune %s %ux%u%s:", t.fmt == 8 ? "q3s" : "q4s", e->swar_tab[ent].rows, t.cols,
                      t.rows != e->swar_tab[ent].rows ? " (timed on the first rows)" : "");
     for (uint32_t n = 1; n <= 4; n++) {
@@ -2204,7 +2208,7 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
         uint32_t nsamp = 0;
         e->swar_tab[ent].v[n - 1] = 1;
         o += snprintf(line + o, sizeof(line) - o, " n=%u", n);
-        for (int v = 0; v < 5; v++) {
+        for (int v = 0; v < SWAR_NV; v++) {
             if (swar_split[v] > 1 && t.rows > e->yp_rows) continue;
             if (!(t.fmt == 8 ? e->k_swar3 : e->k_swar)[n - 1][v]) continue;   // (q3s has no 16-wave variant)
             begin(e);
@@ -2726,6 +2730,132 @@ int asr_reload(Engine* e) {
 }
 
 #include "engine_t27.inc"
+
+// For each unique 27B fmt 20 (t13, 4-bit scales) matrix shape (plus lm_head's 65536 draft rows) and decode n = 1..3,
+// benchmark (variant: w8_x, w4_x, w8_pg, w4_pg) x candidate split values, verify output within 1e-4 against the
+// reference kernel, log one summary line per shape, and store the fastest (variant, split) in e->t27_tab[].
+static void t27_tune_shape(Engine* e, uint32_t idx, uint32_t req_rows) {
+    static const uint32_t cand_splits[6] = {1, 2, 3, 4, 6, 8};
+    const Tensor* t = &e->t[idx];
+    if (t->fmt != 20 || !e->k_hq8 || !e->k_tsum || !e->k_tl4x[0] || !e->pf_h || !e->pf_a) return;
+    uint32_t R = req_rows && req_rows < t->rows ? req_rows : t->rows, K = t->cols;
+    for (int i = 0; i < e->t27_n; i++)
+        if (e->t27_tab[i].rows == R && e->t27_tab[i].cols == K) return;
+    if (e->t27_n >= (int)(sizeof(e->t27_tab) / sizeof(e->t27_tab[0]))) return;
+    if ((uint64_t)3 * K > pf_h_floats) return;
+    uint32_t R_time = R;
+    while ((uint64_t)3 * R_time > pf_a_floats) R_time = (R_time / 2) & ~63u;
+    if (!R_time) return;
+    uint64_t w = W(e, idx), bits = 0;
+    for (int i = 0; i < e->n_signs; i++)
+        if (e->sign_w[i] == K) bits = e->had_bits + (uint64_t)e->sign_bits_off[i] * 4;
+    if (!bits) return;
+    uint32_t all_tiles = (t->rows + 63) / 64, ntiles_time = (R_time + 63) / 64, ntiles_full = (R + 63) / 64;
+    uint64_t srow = w + t->scales + (uint64_t)all_tiles * (K / 256) * 64;
+    uint32_t ldy_bound = req_rows && req_rows < t->rows ? t->rows : R + (e->gdn_n > 10 ? 2 * e->n_vh : 0);
+    int ent = e->t27_n++;
+    memset(&e->t27_tab[ent], 0, sizeof(e->t27_tab[ent]));
+    e->t27_tab[ent].rows = R, e->t27_tab[ent].cols = K;
+    float* X = (float*)(uintptr_t)e->pf_h;
+    for (uint32_t k = 0; k < 3 * K; k++) X[k] = (float)(((k * 2654435761u) >> 16) & 1023) / 512.0f - 1.0f;
+    __asm__ volatile("sfence" ::: "memory");
+    char line[512];
+    int o = snprintf(line, sizeof(line), "t27 tune %ux%u%s:", R, K,
+                     R_time != R ? " (timed on the first rows)" : "");
+    for (uint32_t nt = 1; nt <= 3; nt++) {
+        static float ref[2048];
+        volatile float* Y = (volatile float*)(uintptr_t)e->pf_a;
+        uint64_t ny = (uint64_t)nt * R_time, stride = ny / 2048 + 1;
+        // Reference run: had_q8 (populates q8/qdx/qxs for all candidates of this nt) + base kernel with split=1.
+        const GpuKernel* kref = e->k_tl4[4][nt - 1] ? e->k_tl4[4][nt - 1] : e->k_tl4x[nt - 1];
+        uint32_t per_ref = 64 * e->tl4_waves * e->tl4_rpl;
+        uint32_t g_ref = (ntiles_time * 64 + per_ref - 1) / per_ref;
+        begin(e);
+        dispatch(e, e->k_hq8,
+                 args(e, "pppppppuufu", e->pf_h, (uint64_t)0, bits, (uint64_t)0, e->q8, e->qdx, e->qxs, K, 0u, 0.0, K),
+                 K / 1024 * nt, 256);
+        dispatch(e, kref,
+                 args(e, "ppppppuuuuuup", w, w + t->scales, e->tl4_pat, e->q8, e->qdx, e->pf_a, K, R_time, all_tiles,
+                      1u, R_time, 0u, srow),
+                 g_ref, 64 * e->tl4_waves);
+        if (submit(e)) return;
+        float mx = 0;
+        uint32_t nsamp = 0;
+        for (uint64_t y = 0; y < ny && nsamp < 2048; y += stride, nsamp++) {
+            float a = Y[y], r = a < 0 ? -a : a;
+            ref[nsamp] = a;
+            if (r > mx) mx = r;
+        }
+        double best = 1e9, base_dt = -1.0;
+        int best_v = -1;
+        uint32_t best_s = 0;
+        uint32_t base_g = (ntiles_full * 64 + per_ref - 1) / per_ref;
+        uint32_t base_s = t27_split(base_g, 0);
+        for (int v = 0; v < T27_NV; v++) {
+            const GpuKernel* k = t27_decode_kernel(e, nt, v);
+            if (!k) continue;
+            uint32_t waves = t27_vwaves[v], per_k = 64 * waves;
+            uint32_t g_time = (ntiles_time * 64 + per_k - 1) / per_k;
+            uint32_t g_full = (ntiles_full * 64 + per_k - 1) / per_k;
+            for (int si = 0; si < 6; si++) {
+                uint32_t s = cand_splits[si];
+                if (!t27_split_ok(e, K, nt, ldy_bound, g_full, s)) continue;
+                begin(e);
+                for (int rep = 0; rep < 3; rep++) {
+                    if (s > 1) {
+                        dispatch(e, k,
+                                 args(e, "ppppppuuuuuup", w, w + t->scales, e->tl4_pat, e->q8, e->qdx, e->yp27, K,
+                                      R_time, all_tiles, s, R_time, 0u, srow),
+                                 g_time * s, 64 * waves);
+                        dispatch(e, e->k_tsum, args(e, "ppuuuuu", e->yp27, e->pf_a, R_time, nt, s, R_time, 0u),
+                                 (nt * R_time + 255) / 256, 256);
+                    } else {
+                        dispatch(e, k,
+                                 args(e, "ppppppuuuuuup", w, w + t->scales, e->tl4_pat, e->q8, e->qdx, e->pf_a, K,
+                                      R_time, all_tiles, 1u, R_time, 0u, srow),
+                                 g_time, 64 * waves);
+                    }
+                }
+                if (submit(e)) return;
+                double dt = e->last_gpu_seconds / 3;
+                float md = 0;
+                uint32_t c = 0;
+                for (uint64_t y = 0; y < ny && c < 2048; y += stride, c++) {
+                    float a = Y[y], d = a - ref[c] < 0 ? ref[c] - a : a - ref[c];
+                    if (!(d <= md)) md = d;
+                }
+                int ok = c == nsamp && md <= 1e-4f * (mx > 0 ? mx : 1);
+                if (ok && v == 0 && s == base_s) base_dt = dt;
+                if (ok && dt < best) best = dt, best_v = v, best_s = s;
+            }
+        }
+        if (best_v >= 0 && best_s >= 1) {
+            e->t27_tab[ent].v[nt - 1] = (uint8_t)best_v;
+            e->t27_tab[ent].split[nt - 1] = (uint8_t)best_s;
+            if (o < (int)sizeof(line)) {
+                if (base_dt > 0)
+                    o += snprintf(line + o, sizeof(line) - o, " n=%u %s/s%u %.3f (base s%u %.3f);", nt,
+                                  t27_vnames[best_v], best_s, best * 1e3, base_s, base_dt * 1e3);
+                else
+                    o += snprintf(line + o, sizeof(line) - o, " n=%u %s/s%u %.3f;", nt, t27_vnames[best_v], best_s,
+                                  best * 1e3);
+            }
+        }
+    }
+    say("%s", line);
+}
+
+static void t27_tune(Engine* e) {
+    if (!e->t27 || !e->k_tl4x[0]) return;
+    for (uint32_t i = 0; i < e->n_tensors; i++)
+        if (e->t[i].fmt == 20) t27_tune_shape(e, i, 0);
+    if (e->mtp_use)
+        for (uint32_t i = e->n_tensors + e->ext_recs; i < e->n_tensors + e->ext_recs + e->mtp_recs; i++)
+            if (e->t[i].fmt == 20) t27_tune_shape(e, i, 0);
+    if (e->head_idx < e->n_tensors && e->t[e->head_idx].fmt == 20 && e->t[e->head_idx].rows > 65536)
+        t27_tune_shape(e, e->head_idx, 65536);
+}
+
 #include "engine_t3.inc"
 #include "engine_s3g.inc"
 
