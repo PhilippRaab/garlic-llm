@@ -3150,7 +3150,7 @@ int main(void) {
         if (api_job_now) {   // an API request: the model answers it now, the chat waits
             api_job(api_job_now);
             api_done(api_job_now);
-            api_conv_keep();   // (the conversation on the disk: once the client has its answer)
+            if (!api_waiting()) api_conv_keep();   // (defer disk park when another request is already queued)
             prev = read_buttons();   // (a button still held from the wait is not a new press)
         }
         uint32_t buttons = read_buttons();

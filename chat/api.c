@@ -191,6 +191,14 @@ ApiJob* api_take(void) {
     return j;
 }
 
+int api_waiting(void) {
+    if (!ready) return 0;
+    scePthreadMutexLock(&api_mu);
+    int w = queue_head != NULL;
+    scePthreadMutexUnlock(&api_mu);
+    return w;
+}
+
 void api_done(ApiJob* job) {
     size_t n = job->body_len;
     sceNetSocketClose(job->fd);

@@ -29,6 +29,7 @@ const char* api_address(void);
 // being answered included; more get 503). The server thread does not wait for them: it goes on answering other
 // connections (/v1/models, /health) while the model writes a reply.
 ApiJob* api_take(void);
+int api_waiting(void);
 void api_done(ApiJob* job);
 // Writes all n bytes to fd. Returns 0, or -1 if the client went away.
 int api_send(int fd, const char* p, size_t n);
