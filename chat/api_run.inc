@@ -86,6 +86,7 @@ static int api_conv_min = 1024;          // tokens of the shortest state worth k
 static Conv api_conv;
 static int api_conv_state;               // 0: not opened yet, 1: open, -1: off (this cache is not one that is kept)
 static int api_conv_n;                   // api_snap_n when the copy last went to the disk or came from it (0: neither)
+static int api_last_tool_call;           // 1 when the last reply returned tool_calls (skip conv_disk mid-loop)
 static const char* app_version(void);    // (main.c: the version Settings shows)
 
 // Qwen's tool tokens, by their place after <|im_start|> in its vocabulary
@@ -544,7 +545,7 @@ static int api_conv_use(int n, int head, int beyond) {
 // After a request is answered (main.c): the first copy, when it is a new one and long enough, goes to the disk with
 // the cache of its positions. Nothing has run the model since the reply, so both are still the request's.
 static void api_conv_keep(void) {
-    if (api_snap_n < api_conv_min || api_snap_n == api_conv_n || !api_conv_open() || !api_conv_fits()) return;
+    if (api_last_tool_call || api_snap_n < api_conv_min || api_snap_n == api_conv_n || !api_conv_open() || !api_conv_fits()) return;
 #ifdef GARLIC_27B
     if (eng.park_n != api_snap_n || !eng.park_buf) return;
     uint64_t buf = eng.park_buf;
@@ -983,6 +984,7 @@ static void api_job(ApiJob* job) {
         for (int i = 0; i < n_calls; i++) snprintf(calls[i].id, sizeof(calls[i].id), "call_%s_%d", id + 9, i + 1);
     }
     if (n_calls > 0) finish = "tool_calls";
+    api_last_tool_call = n_calls > 0;
     double dt = now() - t0;
     if (think)
         say("api: reasoning %d tokens%s", think_n, cut ? " (cut: closing sentence fed)" : in_think ? " (unfinished)" : "");
