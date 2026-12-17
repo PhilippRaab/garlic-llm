@@ -22,6 +22,7 @@ typedef struct {
 #define SWAR_NV 9    // the 1..4-token SWAR variants (engine_swar.inc swar_waves / swar_split)
 #define SWAR8_NV 6   // the 8-token SWAR variants (engine_swar.inc swar8_names)
 #define SWAR16_NV 2  // the 16-token SWAR variants (engine_swar.inc swar16_names)
+#define SWAR_GEMM_NV 5  // the 2D tiled SWAR GEMM variants (engine_swar.inc swar_gemm_names)
 #define T27_NV 4     // the 1..3-token 27B fmt 20 decode variants (engine_t27.inc t27_vnames)
 
 typedef struct {
@@ -265,10 +266,10 @@ typedef struct {
     // 8 tokens a read (shaders/swar8.h); NULL: not in kernels.bin, or /data/garlic_lotes.txt = 0
     const GpuKernel *k_swar8[SWAR8_NV], *k_swar38[SWAR8_NV];
     const GpuKernel *k_swar16[SWAR16_NV], *k_swar316[SWAR16_NV];
-    const GpuKernel *k_swar_gemm, *k_swar3_gemm;
+    const GpuKernel *k_swar_gemm[SWAR_GEMM_NV], *k_swar3_gemm[SWAR_GEMM_NV];
     uint64_t x8, dx8, init8, yp;
-    uint64_t yp_rows;                            // the largest rows x 4 tokens x 4 parts the partial sums take
-    struct { uint32_t rows, cols, fmt; uint8_t v[4], v8, v16, gemm; } swar_tab[24];   // gemm: bits for 16/32/64
+    uint64_t yp_rows, yp_floats;                 // split-K partial sums: max rows (1..8 tokens); total floats
+    struct { uint32_t rows, cols, fmt; uint8_t v[4], v8, v16, gemm[3]; } swar_tab[24];   // gemm[0..2]: 1+v for 16/32/64
     int swar_n;
     // Ternary Bonsai 2.5 27B (model.idx "PMT5", engine_t27.inc): ternary matrices (fmt 9) on a rotated input, the
     // embedding rows on the disk (fmt 10), lm_head's rare rows on the disk with one probe row per group of them

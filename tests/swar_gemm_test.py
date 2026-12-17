@@ -48,7 +48,10 @@ typedef float4 float4v;
         # and wave reduction, rather than a dense dequantized matmul.
         waves = 8 if bits == 4 else 4
         ref8 = cl.Kernel(prog, "ref8_w8" if bits == 4 else "ref3_8_w4")
-        tiled = cl.Kernel(prog, f"swar_gemm16_q{bits}s")
+        variants = [(f"swar_gemm16_q{bits}s", 128, 16, 1), (f"swar_gemm32_q{bits}s", 128, 32, 1)]
+        if bits == 4:
+            variants += [("swar_gemm16_r64_q4s", 64, 16, 1), ("swar_gemm16_s2_q4s", 128, 16, 2),
+                         ("swar_gemm16_s4_q4s", 128, 16, 4)]
 
         def run(k, threads, groups, a, b, start, acc=0, gate_buf=None):
             y = buf(start)
@@ -61,23 +64,32 @@ typedef float4 float4v;
         tiles = rows // 128
         ref = np.concatenate([run(ref8, waves * 64, tiles, i, i + 8, np.full((8, rows), np.nan, np.float32))
                               for i in range(0, 64, 8)])
-        for n in (16, 32, 64):
-            got = run(tiled, 256, tiles * (n // 16), 0, n, np.full((n, rows), np.nan, np.float32))
-            assert np.isfinite(got).all() and np.isfinite(ref[:n]).all()
-            err = np.abs(got - ref[:n])
-            maxabs = np.max(err)
-            denom = np.abs(ref[:n])
-            nonzero = denom != 0
-            maxrel = np.max(err[nonzero] / denom[nonzero])
-            normalized = maxabs / np.max(denom)
-            print(f"q{bits}s {rows}x{cols} n={n}: max abs={maxabs:.6g}, max rel (nonzero ref)={maxrel:.6g}, "
-                  f"normalized max error={normalized:.6g}", flush=True)
-            assert normalized <= 1e-4
-            if n == 16:
-                initial = rng.standard_normal(got.shape).astype(np.float32)
-                np.testing.assert_allclose(run(tiled, 256, tiles, 0, n, initial, 1), got + initial, atol=1e-5)
-                np.testing.assert_array_equal(run(tiled, 256, tiles, 0, n, initial, 1, gate), initial)
-    print("15 shape/batch cases passed (including accumulation and gate for each shape)")
+        for kname, tr, tn, split in variants:
+            tiled = cl.Kernel(prog, kname)
+            for n in (16, 32, 64):
+                if n < tn or cols % (64 * split if split > 1 else (32 if tn == 32 else 64)):
+                    continue
+                groups = (rows // tr) * (n // tn) * split
+                if split > 1:
+                    yp = run(tiled, 256, groups, 0, n, np.full((split, n, rows), np.nan, np.float32), n * rows)
+                    got = yp.sum(axis=0)
+                else:
+                    got = run(tiled, 256, groups, 0, n, np.full((n, rows), np.nan, np.float32))
+                assert np.isfinite(got).all() and np.isfinite(ref[:n]).all()
+                err = np.abs(got - ref[:n])
+                maxabs = np.max(err)
+                denom = np.abs(ref[:n])
+                nonzero = denom != 0
+                maxrel = np.max(err[nonzero] / denom[nonzero])
+                normalized = maxabs / np.max(denom)
+                print(f"{kname} {rows}x{cols} n={n}: max abs={maxabs:.6g}, max rel (nonzero ref)={maxrel:.6g}, "
+                      f"normalized max error={normalized:.6g}", flush=True)
+                assert normalized <= 1e-4
+                if n == tn and split == 1:
+                    initial = rng.standard_normal(got.shape).astype(np.float32)
+                    np.testing.assert_allclose(run(tiled, 256, groups, 0, n, initial, 1), got + initial, atol=1e-5)
+                    np.testing.assert_array_equal(run(tiled, 256, groups, 0, n, initial, 1, gate), initial)
+    print("all shape/variant/batch cases passed (including accumulation and gate)")
 
 
 if __name__ == "__main__":
