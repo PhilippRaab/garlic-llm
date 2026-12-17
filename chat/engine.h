@@ -288,6 +288,7 @@ typedef struct {
     int state16;                  // the DeltaNet state in fp16
     int state8;                   // ... or in int8 with a float per 32 values of a row (shaders/q27.cl delta_*_q8)
     const GpuKernel *k_delta_q8, *k_deltar_q8;
+    const GpuKernel *k_delta_decode_q8;
     uint32_t kv_kbits, kv_vbits;  // the TurboQuant cache's bits for k and v (4 / 4; the 27B may ask 3 / 3 or 2 / 3)
     const GpuKernel *k_had, *k_mvh, *k_mvb, *k_probe, *k_delta_h, *k_deltar_h, *k_tmm;
     // kernels-27b's products (shaders/tern.h, "tl4" layout: fmt 16 t7, 17 t13, 18 cb6, 19 t13 with 8-bit scales and

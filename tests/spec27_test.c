@@ -5,6 +5,7 @@
 //  - the tokens are the text's, one by one: the same reply as one token a pass;
 //  - every row is drawn with the seed it would have alone, and every draft with the seed of the row that checks it;
 //  - the Gated DeltaNet's commit runs for exactly the drafts kept (2 dispatches a layer, their count), never without;
+//    with the fused kernel present, one dispatch updates all layers for the same accepted prefix;
 //  - the head gets the pair of every position once it is certain, in order, and the carry follows;
 //  - the drafts checked follow what was kept (none when they keep failing, two when both keep being right), special
 //    tokens are never drafted, and max_new and the context's end are respected;
@@ -40,9 +41,10 @@ static void fail(Engine* e, const char* fmt, ...) {
     va_end(ap);
 }
 static GpuKernel kpool[64];
-static int nkpool;
+static int nkpool, fast_blob;
 static const GpuKernel* kernel_opt(Engine* e, const char* name) {
     (void)e;
+    if (!fast_blob && !strcmp(name, "recurrent_commit_q8_all")) return NULL;
     for (int i = 0; i < nkpool; i++)
         if (!strcmp(kpool[i].name, name)) return &kpool[i];
     snprintf(kpool[nkpool].name, sizeof(kpool[nkpool].name), "%s", name);
@@ -51,16 +53,17 @@ static const GpuKernel* kernel_opt(Engine* e, const char* name) {
 typedef struct {
     char k[32], spec[24];
     uint64_t v[16];
-    uint32_t groups;
+    uint32_t groups, threads;
 } Disp;
 static Disp dlog[4096], cur;
 static int ndisp;
 static void dispatch(Engine* e, const GpuKernel* k, uint64_t a, uint32_t g, uint32_t t) {
-    (void)e, (void)a, (void)t;
+    (void)e, (void)a;
     if (ndisp == 4096) return;
     dlog[ndisp] = cur;
     snprintf(dlog[ndisp].k, sizeof(dlog[ndisp].k), "%s", k ? k->name : "(none)");
-    dlog[ndisp++].groups = g;
+    dlog[ndisp].groups = g;
+    dlog[ndisp++].threads = t;
 }
 static uint64_t test_args(const char* spec, ...) {
     va_list ap;
@@ -219,6 +222,7 @@ static uint32_t pass_pos;                     // the pass being run: its first p
 static int seed_errors, commit_errors, head_next, head_errors, draft_stops;
 static int check_runs, check_errors;          // the test aid's submissions
 static int commits_due;                       // drafts kept by the last pass, to be committed by the next submission
+static unsigned fast_counts;
 static int rest_errors, max_rows_resting;     // passes while the head rests: where h, the embedding and the carry go
 static uint32_t reply_follow;                 // the position the head follows from in a reply (spec_follow)
 static int head_raw_min = -1;                 // the smallest of the head's own indices since it was last reset
@@ -241,6 +245,20 @@ static void gpu_runs(Engine* e) {
         if (!strcmp(x->k, "attn")) is_pass = 1;
         if (!strcmp(x->k, "conv_commit_n")) convc++, count = (uint32_t)x->v[3];
         if (!strcmp(x->k, "delta_rows_q8_v") && x->v[11] == 1) deltac++, commit_errors += x->v[10] != count;
+        if (!strcmp(x->k, "recurrent_commit_q8_all")) {
+            convc++, deltac++, count = (uint32_t)x->v[8];
+            CHECK(x->v[0] == g27.tab && x->v[1] == g27.raw && x->v[2] == g27.xs && x->v[3] == e->conv_n &&
+                  x->v[4] == e->n_kh && x->v[5] == e->n_vh && x->v[6] == g27.ld && x->v[7] == S27_KMAX);
+            CHECK(x->groups == g27.nl * 4 * e->n_vh && x->threads == 128);
+            const uint64_t* tab = (const uint64_t*)(uintptr_t)g27.tab;
+            for (uint32_t i = 0, li = 0; i < e->n_layers; i++) {
+                if (e->full_mask >> i & 1) continue;
+                uint32_t b = e->layer_base[i];
+                CHECK(tab[4 * li] == e->kc[i] && tab[4 * li + 1] == e->vc[i] &&
+                      tab[4 * li + 2] == W(e, b + 4) && tab[4 * li + 3] == W(e, b + 5));
+                li++;
+            }
+        }
         if (!strcmp(x->k, "head_qk")) {   // the head's pairs: positions in order, each once it is certain
             // (its own index is the position less pbase: the checks here are in the conversation's positions)
             uint32_t i0 = (uint32_t)x->v[1] + g27.pbase, c = (uint32_t)x->v[2];
@@ -281,8 +299,10 @@ static void gpu_runs(Engine* e) {
         commits_due = 0;                    // (the drafts it keeps: those right, in a row)
         while (commits_due < rows - 1 && g27.d[commits_due] == truth(pass_pos + 1 + (uint32_t)commits_due)) commits_due++;
     } else {
-        commit_errors += convc != deltac || (commits_due ? convc != (int)g27.nl || count != (uint32_t)commits_due
+        commit_errors += convc != deltac || (commits_due ? convc != (int)(g27.tab ? 1 : g27.nl) ||
+                                                            count != (uint32_t)commits_due
                                                          : convc != 0);
+        if (g27.tab) fast_counts |= 1u << commits_due;
         commits_due = 0;
     }
 }
@@ -317,6 +337,10 @@ static void setup(void) {
     e.k_rmsr = kernel_opt(&e, "rmsr"), e.k_copy = kernel_opt(&e, "copy"), e.k_sigr = kernel_opt(&e, "sigr");
     e.k_silur = kernel_opt(&e, "silur"), e.k_convr = kernel_opt(&e, "conv_silu_rows");
     e.k_deltar_q8 = kernel_opt(&e, "delta_rows_q8"), e.k_sample = kernel_opt(&e, "sample");
+    if (fast_blob && e.neo) {
+        e.k_delta_decode_q8 = kernel_opt(&e, "delta_rows_q8_decode");
+        e.k_deltar_norm = kernel_opt(&e, "delta_rows_norm");
+    }
     spec27_setup(&e);
 }
 
@@ -458,6 +482,44 @@ static void test_neo_timing(void) {
     CHECK(engine_spec_step(&e, 1000 + truth(43), 43, 0.7f, SEED0 + 43, 1, out, &n, &next) == -1);
     CHECK(g27.t_pass[0] == p.t_pass[0] && g27.t_draft == p.t_draft && g27.t_chain == p.t_chain);
     submit_error = 0, submit_ms = 0;
+}
+
+static void test_fast_recurrence(void) {
+    fast_blob = 1, setup_rows = 64;
+    setup();
+    CHECK(g27.tab && e.k_delta_decode_q8 && e.k_deltar_norm);
+    for (uint32_t i = 0; i < e.n_layers; i++) {
+        kc[i] = 1000 + i, vc[i] = 2000 + i;
+        tt[lbase[i] + 4].gpu = 3000 + i, tt[lbase[i] + 5].gpu = 4000 + i;
+    }
+    for (uint32_t n = 1; n <= S27_ROWS; n++) {
+        int shards = 0, norms = 0;
+        begin(&e);
+        spec27_rows(&e, n, 40, 1.0f, SEED0 + 40, 0);
+        for (int d = 0; d < ndisp; d++) {
+            const Disp* x = &dlog[d];
+            CHECK(strcmp(x->k, "delta_rows_q8_v") && strcmp(x->k, "delta_rows_q8"));
+            if (!strcmp(x->k, "delta_rows_q8_decode")) {
+                CHECK(x->groups == 4 * e.n_vh && x->threads == 128 && x->v[8] == n &&
+                      x->v[0] == e.pf_a && x->v[4] == e.pf_h && x->v[7] == g27.ld);
+                CHECK(!strcmp(dlog[d + 1].k, "delta_rows_norm"));
+                shards++;
+            }
+            if (!strcmp(x->k, "delta_rows_norm")) {
+                CHECK(x->groups == n * e.n_vh && x->threads == 128 && x->v[2] == e.pf_h && x->v[6] == g27.ld);
+                norms++;
+            }
+        }
+        CHECK(shards == (int)g27.nl && norms == shards);
+    }
+    const uint32_t patterns[] = {0u, 0xAAAAAAAAu, 0xFFFFFFFFu};
+    for (unsigned i = 0; i < sizeof(patterns) / sizeof(*patterns); i++) {
+        int passes, kept;
+        pattern = patterns[i], g27.a1 = 0.9f, g27.a2 = 0.9f, g27.rest = 0;
+        CHECK(reply(40, 80, 100000, 0.7f, &passes, &kept));
+    }
+    CHECK(fast_counts == 7 && commit_errors == 0);
+    fast_blob = 0;
 }
 
 int main(void) {
@@ -656,6 +718,7 @@ int main(void) {
     CHECK(seed_errors == 0 && commit_errors == 0 && head_errors == 0);
     test_verify_fusion();
     test_neo_timing();
+    test_fast_recurrence();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

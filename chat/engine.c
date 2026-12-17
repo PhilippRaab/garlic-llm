@@ -436,6 +436,8 @@ static int load_kernels(Engine* e, const char* dir) {
                                          e->state16 ? "delta_rows_h_split" : "delta_rows_split");
         e->k_deltar_norm = kernel_opt(e, "delta_rows_norm");
     }
+    if (e->t27 && e->state8 && e->dk == 128 && e->dv == 128 && e->k_deltar_norm)
+        e->k_delta_decode_q8 = kernel_opt(e, "delta_rows_q8_decode");
     // (the fused forms of verify.h, when kernels.bin has them: the norm, SiLU and gate of a batch straight to the
     // int8 activations of the SWAR product that follows, without the float rows' round-trip)
     e->k_rmsq8 = kernel_opt(e, "rmsnorm_q8_rows");
@@ -1184,12 +1186,21 @@ static void step(Engine* e, uint32_t pos, uint32_t forced, uint32_t slot, int sa
                 t27_small(e, b + 10, e->xn, e->hidden, e->lin + (uint64_t)e->t[b + 2].rows * 4, e->t[b + 10].rows, 1);
             dispatch(e, e->k_conv, args(e, "pppu", e->lin, W(e, b + 3), kc, (uint32_t)e->conv_n),
                      (uint32_t)(e->conv_n + 255) / 256, 256);
-            dispatch(e, e->state8 ? e->k_delta_q8 : e->state16 ? e->k_delta_h : e->k_delta,
-                     args(e, "ppppppuuf", e->lin, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->attn, e->n_kh,
-                          e->n_vh, (double)e->eps),
-                     e->n_vh, 256);
+            if (e->k_delta_decode_q8) {
+                uint32_t ld = (uint32_t)e->conv_n + vd + 2 * e->n_vh;
+                dispatch(e, e->k_delta_decode_q8,
+                         args(e, "pppppuuuu", e->lin, W(e, b + 4), W(e, b + 5), vc, e->attn, e->n_kh, e->n_vh, ld, 1u),
+                         4 * e->n_vh, 128);
+                dispatch(e, e->k_deltar_norm,
+                         args(e, "pppuufu", e->lin, W(e, b + 6), e->attn, e->n_kh, e->n_vh, (double)e->eps, ld),
+                         e->n_vh, 128);
+            } else {
+                dispatch(e, e->state8 ? e->k_delta_q8 : e->state16 ? e->k_delta_h : e->k_delta,
+                         args(e, "ppppppuuf", e->lin, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->attn, e->n_kh,
+                              e->n_vh, (double)e->eps),
+                         e->n_vh, 256);
+            }
             matvec(e, b + 7, e->attn, e->o);
-            (void)vd;
             goto mlp_block;
         }
         matvec(e, b + 4, e->xn, e->qkv);
