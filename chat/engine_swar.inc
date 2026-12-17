@@ -16,6 +16,10 @@ static const char* const swar8_names[SWAR8_NV] = {"w8", "w8_r4", "w4_r2_o5", "w8
 static const uint32_t swar8_waves[SWAR8_NV] = {8, 8, 4, 8, 4, 4}, swar8_split[SWAR8_NV] = {1, 1, 1, 2, 1, 1};
 static const char* const swar16_names[SWAR16_NV] = {"w4_r4", "w8_r4"};
 static const uint32_t swar16_waves[SWAR16_NV] = {4, 8};
+static const char* const swar_gemm_names[SWAR_GEMM_NV] = {"16", "16_r64", "16_s2", "16_s4", "32"};
+static const uint32_t swar_gemm_tr[SWAR_GEMM_NV] = {128, 64, 128, 128, 128};
+static const uint32_t swar_gemm_tn[SWAR_GEMM_NV] = {16, 16, 16, 16, 32};
+static const uint32_t swar_gemm_split[SWAR_GEMM_NV] = {1, 1, 2, 4, 1};
 
 int swar_fixed = -1;   // (tests: >= 0 forces one variant for every shape and token count, so n tokens sum like 1;
                        //  no groups of 8 or 16 then)
@@ -49,23 +53,54 @@ static int swar16_kernels(Engine* e, int on) {
 }
 
 static int swar_gemm_kernels(Engine* e, int on) {
-    e->k_swar_gemm = on ? kernel_opt(e, "swar_gemm16_q4s") : NULL;
-    e->k_swar3_gemm = on ? kernel_opt(e, "swar_gemm16_q3s") : NULL;
-    return (e->k_swar_gemm != NULL) + (e->k_swar3_gemm != NULL);
+    int n = 0;
+    for (int v = 0; v < SWAR_GEMM_NV; v++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "swar_gemm%s_q4s", swar_gemm_names[v]);
+        n += (e->k_swar_gemm[v] = on ? kernel_opt(e, nm) : NULL) != NULL;
+        snprintf(nm, sizeof(nm), "swar_gemm%s_q3s", swar_gemm_names[v]);
+        n += (e->k_swar3_gemm[v] = on ? kernel_opt(e, nm) : NULL) != NULL;
+    }
+    return n;
 }
 
-static const GpuKernel* swar_gemm_kernel(Engine* e, const Tensor* t) {
-    if (t->rows % 128 || t->cols % 64) return NULL;
-    return t->fmt == 8 ? e->k_swar3_gemm : t->fmt == 6 ? e->k_swar_gemm : NULL;
+static const GpuKernel* swar_gemm_kernel(Engine* e, const Tensor* t, int v, uint32_t n) {
+    if (v < 0 || v >= SWAR_GEMM_NV) return NULL;
+    const GpuKernel* k = t->fmt == 8 ? e->k_swar3_gemm[v] : t->fmt == 6 ? e->k_swar_gemm[v] : NULL;
+    if (!k) return NULL;
+    uint32_t tr = swar_gemm_tr[v], tn = swar_gemm_tn[v], S = swar_gemm_split[v];
+    if (t->rows % tr || n < tn || n % tn) return NULL;
+    uint32_t col_align = S > 1 ? 64u * S : (tn == 32 ? 32u : 64u);
+    if (t->cols % col_align) return NULL;
+    uint64_t yp_cap = e->yp_floats ? e->yp_floats : 16ull * e->yp_rows;
+    if (S > 1 && (uint64_t)S * n * t->rows > yp_cap) return NULL;
+    return k;
+}
+
+static inline int swar_gemm_any(Engine* e, const Tensor* t) {
+    for (int v = 0; v < SWAR_GEMM_NV; v++)
+        if (swar_gemm_kernel(e, t, v, 64)) return 1;
+    return 0;
 }
 
 static int swar_gemm_size(uint32_t n) { return n >= 64 ? 2 : n >= 32 ? 1 : 0; }
 
-static void swar_gemm_dispatch(Engine* e, const GpuKernel* k, const Tensor* t, uint64_t w, uint32_t n,
+static void swar_gemm_dispatch(Engine* e, int v, const Tensor* t, uint64_t w, uint32_t n,
                                uint64_t y, uint32_t acc, uint64_t gate) {
-    dispatch_nobarrier(e, k, args(e, "ppppppuuup", w, w + t->scales, e->x8, e->dx8, e->init8, y, t->cols, t->rows,
-                                  acc, gate),
-                       (t->rows / 128) * (n / 16), 256);
+    const GpuKernel* k = t->fmt == 8 ? e->k_swar3_gemm[v] : e->k_swar_gemm[v];
+    uint32_t tr = swar_gemm_tr[v], tn = swar_gemm_tn[v], S = swar_gemm_split[v];
+    uint32_t groups = (t->rows / tr) * (n / tn) * S;
+    if (S > 1) {
+        uint32_t count = n * t->rows;
+        dispatch(e, k, args(e, "ppppppuuup", w, w + t->scales, e->x8, e->dx8, e->init8, e->yp, t->cols, t->rows,
+                            count, gate),
+                 groups, 256);
+        dispatch(e, e->k_sumsplit, args(e, "ppuuup", e->yp, y, count, S, acc, gate), (count + 255) / 256, 256);
+    } else {
+        dispatch_nobarrier(e, k, args(e, "ppppppuuup", w, w + t->scales, e->x8, e->dx8, e->init8, y, t->cols, t->rows,
+                                      acc, gate),
+                           groups, 256);
+    }
 }
 
 static int swar_variant(Engine* e, const Tensor* t, uint32_t n) {
@@ -138,14 +173,15 @@ static void swar_strip_groups(Engine* e, const Tensor* t, uint64_t w, uint32_t t
 // A tiled prefix only at a winning batch size; the tail uses the existing strip kernels.
 static void swar_groups(Engine* e, const Tensor* t, uint64_t w, uint32_t n, uint64_t Y, uint32_t acc, uint64_t gate) {
     uint32_t t0 = 0;
-    const GpuKernel* kg = n >= 16 && swar_fixed < 0 ? swar_gemm_kernel(e, t) : NULL;
-    if (kg) {
+    if (n >= 16 && swar_fixed < 0) {
         int s = swar_gemm_size(n);
         for (int i = 0; i < e->swar_n; i++)
             if (e->swar_tab[i].rows == t->rows && e->swar_tab[i].cols == t->cols && e->swar_tab[i].fmt == t->fmt) {
-                if (e->swar_tab[i].gemm & (1u << s)) {
-                    t0 = 16u << s;
-                    swar_gemm_dispatch(e, kg, t, w, t0, Y, acc, gate);
+                int g = e->swar_tab[i].gemm[s];
+                uint32_t gn = 16u << s;
+                if (g > 0 && swar_gemm_kernel(e, t, g - 1, gn)) {
+                    t0 = gn;
+                    swar_gemm_dispatch(e, g - 1, t, w, t0, Y, acc, gate);
                 }
                 break;
             }

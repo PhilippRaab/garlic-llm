@@ -312,9 +312,12 @@ int main(int argc, char** argv) {
               is_sum(2 + 2 * g, yrow(DOWN, 4 * g), 4 * 4096, 2, 0, 0));
 
     // A Neo batch uses GEMM only at a winning size, with strips for the tail.
-    for (int i = 0; i < 2; i++) {
-        const char* name = i ? "swar_gemm16_q3s" : "swar_gemm16_q4s";
-        if (!kernel_opt(&E, name)) snprintf(have[nhave++], 32, "%s", name);
+    static const char* const gemm_names[7] = {
+        "swar_gemm16_q4s", "swar_gemm16_q3s", "swar_gemm16_r64_q4s",
+        "swar_gemm16_s2_q4s", "swar_gemm16_s4_q4s", "swar_gemm32_q4s", "swar_gemm32_q3s",
+    };
+    for (int i = 0; i < 7; i++) {
+        if (!kernel_opt(&E, gemm_names[i])) snprintf(have[nhave++], 32, "%s", gemm_names[i]);
     }
     for (int s = 0; s < 3; s++) {
         uint32_t n = 16u << s;
@@ -322,23 +325,57 @@ int main(int argc, char** argv) {
             int ti = i ? GATEUP : DOWN;
             const char* name = i ? "swar_gemm16_q3s" : "swar_gemm16_q4s";
             setup(1);
-            E.swar_tab[i].gemm = 1u << s;
+            E.swar_tab[i].gemm[s] = 1;   // v=0: gemm16
             swar_mm(&E, ti, 0x900000000ull, Y0, n, 1, GATE);
             CHECK(ndisp == 2 && nbarrier == 2 && dlog[0].v[4] == n * T[ti].cols / 32 &&
                   is_mv(1, name, ti, 0, Y0, (T[ti].rows / 128) * (n / 16), 256, 1, GATE));
         }
     }
     setup(1);
-    E.swar_tab[0].gemm = 2;   // only 32 won
+    E.swar_tab[0].gemm[1] = 1;   // only 32 won (gemm16)
     swar_groups(&E, &T[DOWN], T[DOWN].gpu, 40, Y0, 1, GATE);
     CHECK(ndisp == 2 && nbarrier == 1 && is_mv(0, "swar_gemm16_q4s", DOWN, 0, Y0, 64, 256, 1, GATE) &&
           is_mv(1, "swar_mv8_w8_r4", DOWN, 32, yrow(DOWN, 32), 32, 512, 1, GATE));
     setup(1);
-    E.swar_tab[0].gemm = 1;   // 16's result must not override a loss at 32
+    E.swar_tab[0].gemm[0] = 1;   // 16's result must not override a loss at 32
     swar_groups(&E, &T[DOWN], T[DOWN].gpu, 32, Y0, 0, 0);
     CHECK(ndisp == 4 && is_mv(0, "swar_mv8_w8_r4", DOWN, 0, Y0, 32, 512, 0, 0));
+
+    // GEMM v2 variants: r64 (64 rows/WG, 2x WGs, no yp), s2/s4 (split-K -> yp + sum_split), gemm32 (32 tok/WG)
+    setup(1);
+    E.swar_tab[0].gemm[0] = 2;   // v=1: gemm16_r64 at n=16 -> 64 WGs
+    swar_groups(&E, &T[DOWN], T[DOWN].gpu, 16, Y0, 1, GATE);
+    CHECK(ndisp == 1 && nbarrier == 1 && is_mv(0, "swar_gemm16_r64_q4s", DOWN, 0, Y0, 64, 256, 1, GATE));
+
+    setup(1);
+    E.yp_floats = 524288;
+    E.swar_tab[0].gemm[2] = 3;   // v=2: gemm16_s2 at n=64 -> 256 WGs into yp + sum_split
+    swar_groups(&E, &T[DOWN], T[DOWN].gpu, 64, Y0, 1, GATE);
+    CHECK(ndisp == 2 && nbarrier == 3 &&
+          is_mv(0, "swar_gemm16_s2_q4s", DOWN, 0, YP, 256, 256, 64 * 4096, GATE) &&
+          is_sum(1, Y0, 64 * 4096, 2, 1, GATE));
+
+    setup(1);
+    E.yp_floats = 524288;
+    E.swar_tab[0].gemm[1] = 4;   // v=3: gemm16_s4 at n=32 -> 256 WGs into yp + sum_split
+    swar_groups(&E, &T[DOWN], T[DOWN].gpu, 32, Y0, 0, GATE);
+    CHECK(ndisp == 2 && nbarrier == 3 &&
+          is_mv(0, "swar_gemm16_s4_q4s", DOWN, 0, YP, 256, 256, 32 * 4096, GATE) &&
+          is_sum(1, Y0, 32 * 4096, 4, 0, GATE));
+
+    setup(1);
+    E.yp_floats = 524288;
+    E.swar_tab[0].gemm[2] = 4;   // v=3: gemm16_s4 at n=64 needs 4*64*4096 > yp_floats -> falls back to strips
+    swar_groups(&E, &T[DOWN], T[DOWN].gpu, 64, Y0, 0, 0);
+    CHECK(ndisp == 8 && is_mv(0, "swar_mv8_w8_r4", DOWN, 0, Y0, 32, 512, 0, 0));
+
+    setup(1);
+    E.swar_tab[1].gemm[2] = 5;   // v=4: gemm32 q3s at n=64 -> 192 * 2 = 384 WGs
+    swar_groups(&E, &T[GATEUP], T[GATEUP].gpu, 64, Y0, 0, GATE);
+    CHECK(ndisp == 1 && nbarrier == 1 && is_mv(0, "swar_gemm32_q3s", GATEUP, 0, Y0, 384, 256, 0, GATE));
+
     setup(0);
-    CHECK(!E.k_swar_gemm && !E.k_swar3_gemm);
+    for (int v = 0; v < SWAR_GEMM_NV; v++) CHECK(!E.k_swar_gemm[v] && !E.k_swar3_gemm[v]);
 
     // 9B decode variants: q4s w4_s2 / w4_s4 (4 waves, split 2/4), q3s w4_o6 / w8_o6, and fallback on missing kernel / tall rows
     setup(1);
