@@ -200,8 +200,8 @@ int spec_init(Engine* e, const char* dir) {
                 s->fast &= ~FAST_COMMIT;
         }
     }
-    s->theta = 0.5f;   // K up to 5 on Neo (2 on Base); theta=0.50 drafts 4-5 on high-confidence code/tools and stops early on prose
-    s->kmax = e->neo ? 5 : 2;
+    s->theta = e->neo ? 0.35f : 0.5f;   // Neo: K=3, theta=0.35 gives best overall HA prose + tool speed (K up to 5 still available via /data/garlic_spec.txt)
+    s->kmax = e->neo ? 3 : 2;
     {   // /data/garlic_spec.txt: "<kmax> <theta>" (kmax 0 = off)
         char* f = (char*)read_file("/data/garlic_spec.txt", &sz);
         if (f && sz) {
