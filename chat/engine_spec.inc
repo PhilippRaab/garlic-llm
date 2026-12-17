@@ -406,6 +406,7 @@ static void draft_logits(Engine* e, uint64_t orow, uint32_t k, float inv_temp, u
     PROF_TAG("d:lm");
     dispatch(e, e->k_qx8, args(e, "ppppup", orow, e->x8, e->dx8, e->init8, nb, s->st), (nb + 255) / 256, 256);
     swar_chunk(e, &t, w, swar_variant(e, &t, 1), 1, 0, q, 0, s->st);
+    dispatch_barrier(e);
     PROF_TAG("d:sample");
     if (s->fast & FAST_SAMPLE) {   // the row's top and candidates in parallel, then the draw over those
         uint32_t cq = (s->nd + CB_CHUNK - 1) / CB_CHUNK;
