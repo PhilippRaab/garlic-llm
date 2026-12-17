@@ -1139,7 +1139,17 @@ int api_parse_tool_calls(const JNode* pool, const ChatRequest* req, const char* 
     if (!text || len == 0) return 0;
     const char* end = text + len;
     const char* first = find_sub(text, end, "<tool_call>");
-    if (!first) return 0;
+    if (!first) {
+        first = find_sub(text, end, "<function=");
+        if (!first) return 0;
+        int count = parse_xml_functions(pool, req, first, end, calls, 0, max_calls);
+        if (count > 0 && content_out) {
+            const char* ce = first;
+            while (ce > text && (ce[-1] == ' ' || ce[-1] == '\t' || ce[-1] == '\n' || ce[-1] == '\r')) ce--;
+            if (ce > text) sb_add(content_out, text, (size_t)(ce - text));
+        }
+        return count;
+    }
     if (content_out) {
         const char* ce = first;
         while (ce > text && (ce[-1] == ' ' || ce[-1] == '\t' || ce[-1] == '\n' || ce[-1] == '\r')) ce--;

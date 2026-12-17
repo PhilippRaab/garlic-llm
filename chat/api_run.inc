@@ -107,13 +107,30 @@ static size_t api_utf8_whole(const uint8_t* p, size_t n) {
     return n;
 }
 
-// Where a "<tool_call>" that may still be coming begins at the end of p (n bytes), or n: text before it can be sent.
+// Earliest start of a tool call block in p ("<tool_call>" or a bare "<function="), or NULL.
+static const char* api_tool_start(const char* p) {
+    if (!p) return NULL;
+    const char* a = strstr(p, "<tool_call>");
+    const char* b = strstr(p, "<function=");
+    if (!a) return b;
+    if (!b) return a;
+    return a < b ? a : b;
+}
+
+// Where a "<tool_call>" or "<function=" that may still be coming begins at the end of p (n bytes), or n: text before it can be sent.
 static size_t api_tool_prefix(const char* p, size_t n) {
-    static const char tag[] = "<tool_call>";
-    size_t start = n > sizeof(tag) - 1 ? n - (sizeof(tag) - 1) : 0;
-    for (size_t i = start; i < n; i++)
-        if (p[i] == '<' && !memcmp(p + i, tag, n - i)) return i;
-    return n;
+    static const char* const tags[] = {"<tool_call>", "<function="};
+    size_t best = n;
+    for (int t = 0; t < 2; t++) {
+        size_t tlen = strlen(tags[t]);
+        size_t start = n > tlen ? n - tlen : 0;
+        for (size_t i = start; i < best; i++)
+            if (p[i] == '<' && !memcmp(p + i, tags[t], n - i)) {
+                best = i;
+                break;
+            }
+    }
+    return best;
 }
 
 // The first n bytes of p without the spaces and line breaks at their end.
@@ -581,8 +598,11 @@ static int api_read_prompt(int fd, int n, int head, int tool_turn, float temp, i
     int keep = head > from && head < n && api_can_snap(head);   // (a new state to keep: up to this turn's assistant)
     int r = api_read(fd, from, keep ? head : n, temp);
     if (r || !keep) return r;
-    // (in a run of tool calls the state of the question is kept: the next request begins the same way)
-    if (!tool_turn || !hit) api_snap_save(head);
+    // Advance the kept snapshot on tool turns too so multi-tool loops are O(1) incremental instead of O(k^2);
+    // new user turns still reuse the pinned system+tools prefix via api_pin_use().
+    (void)tool_turn;
+    (void)hit;
+    api_snap_save(head);
     return api_read(fd, head, n, temp);
 }
 
@@ -892,7 +912,7 @@ static void api_job(ApiJob* job) {
             }
 #endif
             if (has_tools && !in_call && pend.n) {
-                const char* call = strstr(pend.p, "<tool_call>");
+                const char* call = api_tool_start(pend.p);
                 if (call) {   // the text before the call goes out (without the blank line); the call is read at the end
                     size_t before_call = api_trim_end(pend.p, (size_t)(call - pend.p));
                     if (streamed && api_stream_piece(fd, id, model, created, &pend, before_call, 0)) client_gone = 1;
@@ -953,7 +973,7 @@ static void api_job(ApiJob* job) {
     Sb before;
     sb_init(&before);
     int n_calls = 0;
-    if (has_tools && !strcmp(finish, "stop") && text.p && strstr(text.p, "<tool_call>")) {
+    if (has_tools && !strcmp(finish, "stop") && api_tool_start(text.p)) {
         // the tools' schemas say which arguments are not strings (without them, out of memory: all are text)
         ChatRequest again;
         pool = api_chat_parse_pool(job->body, job->body_len, &again, &err);
@@ -974,7 +994,7 @@ static void api_job(ApiJob* job) {
         if (!client_gone && !error) {
             // what was held back: text that looked like the start of a call (or a call that could not be read)
             if (!n_calls && in_call && text.p) {
-                const char* call = strstr(text.p, "<tool_call>");
+                const char* call = api_tool_start(text.p);
                 size_t from = call ? (size_t)(call - text.p) : text.n;
                 sb_add(&pend, text.p + from, text.n - from);
             }

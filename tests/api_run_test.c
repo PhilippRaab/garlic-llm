@@ -1179,14 +1179,23 @@ static void test_kept_state(void) {
     CHECK(restores == 0 && prompt_len_seen == 54);
     CHECK(cached_tokens_are(0));
 
-    // tool results after the kept question: the question's state stays the one kept
+    // tool results after the kept question: the snapshot advances so multi-tool loops stay incremental
     run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"}]," WEATHER_TOOL "}", plain, 2);
     int kept = api_snap_n;
     run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"},"
             "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
             "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},"
             "{\"role\":\"tool\",\"content\":\"18 C\"}]," WEATHER_TOOL "}", plain, 2);
-    CHECK(kept > 0 && restores == 1 && restored_at == kept && saves == 0 && api_snap_n == kept);
+    int kept2 = api_snap_n;
+    CHECK(kept > 0 && restores == 1 && restored_at == kept && saves == 1 && kept2 > kept);
+    run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"},"
+            "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
+            "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},"
+            "{\"role\":\"tool\",\"content\":\"18 C\"},"
+            "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_2\",\"type\":\"function\","
+            "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},"
+            "{\"role\":\"tool\",\"content\":\"20 C\"}]," WEATHER_TOOL "}", plain, 2);
+    CHECK(restores == 1 && restored_at == kept2 && saves == 1 && api_snap_n > kept2);
 
     snap_room(0);   // no room: nothing is kept
     api_snap_n = 0;
@@ -1785,12 +1794,13 @@ static void test27_tools(void) {
     CHECK(kept_vs_whole(b, &at) && at == -1 && saves == 1);
     int head_q = api_snap_n;
     snprintf(b, sizeof(b), "{\"messages\":[%s,%s]," WEATHER_TOOL ",\"max_tokens\":30}", q, call1);
-    CHECK(kept_vs_whole(b, &at) && at == head_q && saves == 0 && api_snap_n == head_q);
+    CHECK(kept_vs_whole(b, &at) && at == head_q && saves == 1 && api_snap_n > head_q);
+    int head_t1 = api_snap_n;
     snprintf(b, sizeof(b), "{\"messages\":[%s,%s,%s]," WEATHER_TOOL ",\"max_tokens\":30}", q, call1, call2);
-    CHECK(kept_vs_whole(b, &at) && at == head_q && saves == 0 && api_snap_n == head_q);
+    CHECK(kept_vs_whole(b, &at) && at == head_t1 && saves == 1 && api_snap_n > head_t1);
     snprintf(b, sizeof(b), "{\"messages\":[%s,%s,%s,{\"role\":\"assistant\",\"content\":\"18 C and 9 C.\"},"
              "{\"role\":\"user\",\"content\":\"And Arequipa?\"}]," WEATHER_TOOL ",\"max_tokens\":30}", q, call1, call2);
-    CHECK(kept_vs_whole(b, &at) && at == head_q && saves == 1 && api_snap_n > head_q);
+    CHECK(kept_vs_whole(b, &at) && saves == 1 && api_snap_n > head_q);
 }
 
 static void conv27_restart(void) {
@@ -1848,10 +1858,10 @@ static void test27_conv(void) {
     conv27_restart();
     for (int i = 0; i < 3; i++) {
         conv27_check(body[i][1], want[i][1], whole[i][1], head[i], 1);
-        CHECK(saves == 0 && api_snap_n == head[i] && eng.park_buf && eng.park_n == head[i]);
+        CHECK(saves == 1 && api_snap_n > head[i] && eng.park_buf && eng.park_n == api_snap_n);
     }
     for (int i = 0; i < 3; i++) {
-        conv27_check(body[i][2], want[i][2], whole[i][2], head[i], 1);
+        conv27_check(body[i][2], want[i][2], whole[i][2], 0, 0);
         CHECK(saves == 1 && api_snap_n > head[i] && api_conv.slot[i].n == (uint32_t)api_snap_n);
         head[i] = api_snap_n;
     }
