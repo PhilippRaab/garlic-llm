@@ -65,6 +65,12 @@ static int api_sys_end;                  // where the prompt's first system mess
 #define API_PIN_MIN 256                  // the shortest instructions worth a state of their own
 static uint32_t api_pin_ids[API_IDS];    // the ids the second state stands for
 static int api_pin_n;                    // how many (0: none); the engine's pin_n says whether it still stands
+#define API_SYS_TOK_CAP 8192             // max cached system+tools prompt tokens (skips BPE re-tokenization on warm turns)
+#define API_SYS_TXT_CAP 65536
+static char* api_sys_tok_txt;
+static size_t api_sys_tok_len;
+static uint32_t api_sys_tok_ids[API_SYS_TOK_CAP];
+static int api_sys_tok_n;
 // The conversation on the disk. main.c sets the four numbers from /data/garlic_conv.txt before the first request.
 #ifndef API_CONV_PREFIX
 #if defined(GARLIC_ORNITH_DUAL)
@@ -179,6 +185,30 @@ static int api_encode_text(uint32_t* ids, int n, int max, const char* text) {
     return n;
 }
 
+// Same as api_encode_text, but caches the last encoded system / system+tools prompt so repeated turns skip BPE.
+static int api_encode_sys_cached(uint32_t* ids, int n, int max, const char* text, size_t len) {
+    if (api_sys_tok_txt && api_sys_tok_n > 0 && len == api_sys_tok_len && n + api_sys_tok_n <= max &&
+        memcmp(text, api_sys_tok_txt, len) == 0) {
+        memcpy(ids + n, api_sys_tok_ids, (size_t)api_sys_tok_n * sizeof(uint32_t));
+        return n + api_sys_tok_n;
+    }
+    int start = n;
+    n = api_encode_text(ids, n, max, text);
+    int count = n - start;
+    if (!api_oom && count > 0 && count <= API_SYS_TOK_CAP && len > 0 && len <= API_SYS_TXT_CAP && n < max) {
+        char* copy = (char*)malloc(len);
+        if (copy) {
+            memcpy(copy, text, len);
+            free(api_sys_tok_txt);
+            api_sys_tok_txt = copy;
+            api_sys_tok_len = len;
+            memcpy(api_sys_tok_ids, ids + start, (size_t)count * sizeof(uint32_t));
+            api_sys_tok_n = count;
+        }
+    }
+    return n;
+}
+
 // one server-sent event; -1 if the client went away
 static int api_send_event(int fd, const char* json) {
     Sb s;
@@ -271,7 +301,7 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
         }
         api_ids[n++] = IM_START;
         n = encode_into(api_ids, n, cap, "system\n");
-        n = api_encode_text(api_ids, n, cap, sys.p);
+        n = api_encode_sys_cached(api_ids, n, cap, sys.p, sys.n);
         sb_free(&sys);
         if (n + 2 > cap) return -2;
         api_ids[n++] = IM_END;
@@ -338,7 +368,12 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
                 if (n < cap) api_ids[n++] = THINK_END;
                 n = encode_into(api_ids, n, cap, "\n\n");
             }
-            if (content.p) n = api_encode_text(api_ids, n, cap, content.p);
+            if (content.p) {
+                if (!has_tools && i == 0 && api_role_is(role, "system"))
+                    n = api_encode_sys_cached(api_ids, n, cap, content.p, content.n);
+                else
+                    n = api_encode_text(api_ids, n, cap, content.p);
+            }
             if (n_calls) {
                 if (content.n) n = encode_into(api_ids, n, cap, "\n\n");
                 n = api_encode_text(api_ids, n, cap, calls.p);
