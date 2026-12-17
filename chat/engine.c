@@ -84,6 +84,7 @@ static void t27_tl4r(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n
 static int gpu_selftest(Engine* e);   // (after begin)
 static void rows_setup(Engine* e, const char* dir);   // (engine_rows.inc)
 static void rows_drop(Engine* e);
+static void rows_fit(Engine* e, int keep_nd, uint32_t max_rows);
 static void rows_load(Engine* e, ProgressFn progress, void* user);
 // Ternary Bonsai 2.5 27B (engine_t27.inc, at the end)
 static const GpuKernel* kernel_opt(Engine* e, const char* name);
@@ -357,12 +358,12 @@ static int load_kernels(Engine* e, const char* dir) {
         e->k_qx8 = kernel(e, "quant_x8");
         e->k_sumsplit = kernel(e, "sum_split");
         if (!e->k_qx8 || !e->k_sumsplit) return -1;
-        for (int n = 0; n < 4; n++)
+        for (int n = 0; n < 6; n++)
             for (int v = 0; v < SWAR_NV; v++) {
                 char nm[32];
                 snprintf(nm, sizeof(nm), "swar_mv%d_%s", n + 1, var[v]);
-                e->k_swar[n][v] = v < 5 ? kernel(e, nm) : kernel_opt(e, nm);
-                if (v < 5 && !e->k_swar[n][v]) return -1;
+                e->k_swar[n][v] = (n < 4 && v < 5) ? kernel(e, nm) : kernel_opt(e, nm);
+                if (n < 4 && v < 5 && !e->k_swar[n][v]) return -1;
                 snprintf(nm, sizeof(nm), "swar3_mv%d_%s", n + 1, var[v]);
                 e->k_swar3[n][v] = kernel_opt(e, nm);   // (q3s: only needed if the model has such matrices)
             }
@@ -862,11 +863,41 @@ layout:;   // (again from here with 16K when 32K leaves too little)
         }
     }
 
-    if (e->pf && !(e->k_deltar_split && e->k_deltar_norm) && prefill_wy_kernel(e)) {
+    if (e->pf && prefill_wy_kernel(e)) {
+        size_t fs;
+        char* wy_off = (char*)read_file("/data/garlic_wy.txt", &fs);
+        int off = wy_off && fs && wy_off[0] == '0';
+        free(wy_off);
         uint64_t need = (uint64_t)e->n_vh * (4 * WY_ROWS * 128 + 128 * 128) * sizeof(float);
-        uint64_t off = (e->next + 255) & ~255ull;
-        if (need <= (8ull << 20) && off + need + ((uint64_t)eng_tail_mb << 20) <= e->mem_size)
+        uint64_t off_gpu = (e->next + 255) & ~255ull;
+        if (!off && need <= (8ull << 20) && off_gpu + need + ((uint64_t)eng_tail_mb << 20) <= e->mem_size)
             e->pf_wy = gpu_alloc(e, need);
+    }
+
+    // Single-block 9B: if free GPU memory after weights, KV, snap, and WY leaves room beyond eng_tail_mb + 32 MiB
+    // headroom, place the resident embedding row table (32K draft + up to 32K extra rows = up to 144 MiB) in GPU
+    // memory so cold tokens outside the 32K draft table don't stall on HDD reads.
+    if (!e->rowtab && !e->t27 && e->cpu_embed && e->row_nd + e->row_nx) {
+        const Tensor* t0 = &e->t[0];
+        uint64_t rb = t0->cols / 2 + t0->cols / 16;
+        uint64_t off = (e->next + 255) & ~255ull;
+        uint64_t reserve = ((uint64_t)eng_tail_mb + 32) << 20;
+        if (rb && e->mem_size > off + reserve) {
+            uint64_t avail = e->mem_size - off - reserve;
+            uint32_t cap = (uint32_t)(avail / rb);
+            if (cap > 65535) cap = 65535;
+            if (e->row_nd && cap >= e->row_nd + 1) {
+                if (cap < e->row_nd + e->row_nx) rows_fit(e, 1, cap);
+                e->rowtab = gpu_alloc(e, (uint64_t)(e->row_nd + e->row_nx) * rb);
+            } else if (e->row_nx && cap >= 1) {
+                rows_fit(e, 0, cap);
+                e->rowtab = gpu_alloc(e, (uint64_t)e->row_nx * rb);
+            }
+            if (e->rowtab)
+                say("embedding rows: %u draft + %u extra rows (%u MiB) in GPU memory (%u of %u MiB used)",
+                    e->row_nd, e->row_nx, (unsigned)(((uint64_t)(e->row_nd + e->row_nx) * rb) >> 20),
+                    (unsigned)(e->next >> 20), (unsigned)(e->mem_size >> 20));
+        }
     }
 
     if (!e->rowtab) rows_drop(e);
@@ -904,6 +935,9 @@ layout:;   // (again from here with 16K when 32K leaves too little)
         if (e->t27 && e->neo_hw && flexible_available() >=
             (uint64_t)ROW_CACHE * (row_bytes + sizeof(*e->row_tag)) + (16u << 20))
             slots = ROW_CACHE;
+        else if (!e->t27 && e->neo_hw && flexible_available() >=
+                 (uint64_t)(ROW_CACHE / 2) * (row_bytes + sizeof(*e->row_tag)) + (32u << 20))
+            slots = ROW_CACHE / 2;
         e->fd = open(e->weights_path, O_RDONLY);
         for (;;) {
             e->row_cache = row_bytes && slots <= SIZE_MAX / row_bytes ? malloc(slots * row_bytes) : NULL;
@@ -1344,8 +1378,7 @@ static void pfproj(Engine* e, uint32_t idx, uint64_t Y, uint32_t n, uint32_t acc
 static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t n, uint32_t pos0, int sample,
                     float inv_temp, uint32_t seed) {
     uint32_t H = e->hidden;
-    const GpuKernel* wy =
-        !(e->k_deltar_split && e->k_deltar_norm) && n >= WY_ROWS && e->pf_wy ? prefill_wy_kernel(e) : NULL;
+    const GpuKernel* wy = n >= WY_ROWS && e->pf_wy ? prefill_wy_kernel(e) : NULL;
     const GpuKernel* deltar = wy ? wy : e->state8 ? e->k_deltar_q8 : e->state16 ? e->k_deltar_h : e->k_deltar;
     if (e->cpu_embed) {
         dispatch(e, e->k_copy, args(e, "ppu", stage, e->pf_x, n * H), n * H / 256, 256);
@@ -1388,11 +1421,10 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
                          e->n_vh, 256);
                 mmr(e, b + 7, e->pf_h, e->pf_x, n, 1);
             } else {
-                int split4 = e->k_deltar_split4 && (e->k_gnq8 || e->k_deltar_norm);
-                int split = split4 || (e->k_deltar_split && (e->k_gnq8 || e->k_deltar_norm));
-                const GpuKernel* dk = split4 ? e->k_deltar_split4 : split ? e->k_deltar_split : deltar;
-                uint32_t dgroups = split4 ? 4 * e->n_vh : split ? 2 * e->n_vh : e->n_vh;
-                uint32_t dthr = split4 ? 64 : split ? 128 : 256;
+                int split = e->k_deltar_split && (e->k_gnq8 || e->k_deltar_norm);
+                const GpuKernel* dk = split ? e->k_deltar_split : deltar;
+                uint32_t dgroups = split ? 2 * e->n_vh : e->n_vh;
+                uint32_t dthr = split ? 128 : 256;
                 dispatch(e, dk,
                          args(e, "ppppppuufuu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->pf_h, e->n_kh,
                               e->n_vh, (double)e->eps, ld, n),
@@ -2221,13 +2253,13 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
     e->swar_tab[ent].v8 = e->swar_tab[ent].v16 = 255;
     e->swar_tab[ent].gemm[0] = e->swar_tab[ent].gemm[1] = e->swar_tab[ent].gemm[2] = 0;
     Tensor t8 = t;   // (8 tokens: 8 rows of output)
-    while ((uint64_t)4 * t.rows > pf_a_floats) t.rows = (t.rows / 2) & ~127u;   // (timed on the first rows)
+    while ((uint64_t)6 * t.rows > pf_a_floats) t.rows = (t.rows / 2) & ~127u;   // (timed on the first rows)
     while ((uint64_t)8 * t8.rows > pf_a_floats) t8.rows = (t8.rows / 2) & ~127u;
     const GpuKernel* const* k16 = t.fmt == 8 ? e->k_swar316 : e->k_swar16;
     int any16 = 0;
     for (int v = 0; v < SWAR16_NV; v++) any16 |= k16[v] != NULL;
     int try16 = any16 && e->pf_rows >= 16 && 16ull * t.cols <= pf_h_floats && 16ull * shape->rows <= pf_a_floats;
-    uint32_t xr = try16 ? 16 : (uint64_t)8 * t.cols <= pf_h_floats ? 8 : 4;
+    uint32_t xr = try16 ? 16 : (uint64_t)8 * t.cols <= pf_h_floats ? 8 : (uint64_t)6 * t.cols <= pf_h_floats ? 6 : 4;
     uint32_t ng = 0;
     if (swar_gemm_any(e, shape)) {
         for (uint32_t n = 16; n <= 64 && n <= e->pf_rows; n *= 2) {
@@ -2240,19 +2272,23 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
     for (uint32_t k = 0; k < xr * t.cols; k++) X[k] = (float)(((k * 2654435761u) >> 16) & 1023) / 512.0f - 1.0f;
     __asm__ volatile("sfence" ::: "memory");
     double best4 = 0;
-    char line[1536];
+    char line[2048];
     int o = snprintf(line, sizeof(line), "swar tune %s %ux%u%s:", t.fmt == 8 ? "q3s" : "q4s", e->swar_tab[ent].rows, t.cols,
                      t.rows != e->swar_tab[ent].rows ? " (timed on the first rows)" : "");
-    for (uint32_t n = 1; n <= 4; n++) {
+    uint64_t yp_cap = e->yp_floats ? e->yp_floats : 16ull * e->yp_rows;
+    uint32_t nmax = xr >= 6 ? 6 : 4;
+    for (uint32_t n = 1; n <= 6; n++) e->swar_tab[ent].v[n - 1] = 1;
+    for (uint32_t n = 1; n <= nmax; n++) {
+        if (!swar_has_n(e, &t, n)) continue;
         static float ref[2048];
         volatile float* Y = (volatile float*)(uintptr_t)e->pf_a;
         uint64_t ny = (uint64_t)n * t.rows, stride = ny / 2048 + 1;
         double best = 1e9;
         uint32_t nsamp = 0;
         e->swar_tab[ent].v[n - 1] = 1;
-        o += snprintf(line + o, sizeof(line) - o, " n=%u", n);
+        if (o < (int)sizeof(line) - 64) o += snprintf(line + o, sizeof(line) - o, " n=%u", n);
         for (int v = 0; v < SWAR_NV; v++) {
-            if (swar_split[v] > 1 && t.rows > e->yp_rows) continue;
+            if (swar_split[v] > 1 && (t.rows > e->yp_rows || (uint64_t)swar_split[v] * n * t.rows > yp_cap)) continue;
             if (!(t.fmt == 8 ? e->k_swar3 : e->k_swar)[n - 1][v]) continue;   // (q3s has no 16-wave variant)
             begin(e);
             dispatch(e, e->k_qx8, args(e, "ppppup", e->pf_h, e->x8, e->dx8, e->init8, n * (t.cols / 32), (uint64_t)0),
@@ -2274,10 +2310,12 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
             }
             if (v == 0) nsamp = c;
             int ok = c == nsamp && md <= 1e-4f * (mx > 0 ? mx : 1);
-            o += snprintf(line + o, sizeof(line) - o, " %s %.3f%s", names[v], dt * 1e3, ok ? "" : " WRONG");
+            if (o < (int)sizeof(line) - 64)
+                o += snprintf(line + o, sizeof(line) - o, " %s %.3f%s", names[v], dt * 1e3, ok ? "" : " WRONG");
             if (ok && dt < best) best = dt, e->swar_tab[ent].v[n - 1] = (uint8_t)v;
         }
-        o += snprintf(line + o, sizeof(line) - o, " -> %s;", names[e->swar_tab[ent].v[n - 1]]);
+        if (o < (int)sizeof(line) - 64)
+            o += snprintf(line + o, sizeof(line) - o, " -> %s;", names[e->swar_tab[ent].v[n - 1]]);
         if (n == 4) best4 = best;
     }
     const GpuKernel* const* k8 = t.fmt == 8 ? e->k_swar38 : e->k_swar8;

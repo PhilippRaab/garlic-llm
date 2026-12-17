@@ -27,9 +27,9 @@ static int fails, checks;
     } while (0)
 
 // ---- stubs for what engine.c gives the included file ----
-static char have[256][32];   // the kernel names "in kernels.bin"
+static char have[320][32];   // the kernel names "in kernels.bin"
 static int nhave;
-static GpuKernel kpool[256];
+static GpuKernel kpool[320];
 static int nkpool;
 static const GpuKernel* named(const char* name) {   // one kernel object per name
     for (int i = 0; i < nkpool; i++)

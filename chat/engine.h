@@ -19,7 +19,7 @@ typedef struct {
     uint32_t rsrc1, rsrc2, user_sgprs, kernarg_sgpr;
 } GpuKernel;
 
-#define SWAR_NV 9    // the 1..4-token SWAR variants (engine_swar.inc swar_waves / swar_split)
+#define SWAR_NV 9    // the 1..6-token SWAR variants (engine_swar.inc swar_waves / swar_split)
 #define SWAR8_NV 6   // the 8-token SWAR variants (engine_swar.inc swar8_names)
 #define SWAR16_NV 2  // the 16-token SWAR variants (engine_swar.inc swar16_names)
 #define SWAR_GEMM_NV 7  // the 2D tiled SWAR GEMM variants (engine_swar.inc swar_gemm_names)
@@ -251,7 +251,7 @@ typedef struct {
     struct { uint32_t fmt, rows, cols, r[2]; const GpuKernel* k[2]; } pf_mm[8];
     int pf_nmm;
     uint64_t x, xn, attn, hmlp, qkv, lin, o, gu, down, logits, last, history;
-    GpuKernel k[256];             // the kernels of kernels.bin
+    GpuKernel k[320];             // the kernels of kernels.bin
     int nk;
     const GpuKernel *k_embed, *k_rmsnorm, *k_qk, *k_attn, *k_attn_comb, *k_silu, *k_add, *k_mv, *k_sample;
     const GpuKernel *k_sig, *k_conv, *k_delta;   // Qwen3.5 only
@@ -262,14 +262,14 @@ typedef struct {
     // init) for up to PF_ROWS rows, the split-K partial sums, and per matrix shape and number of tokens (1..4, and
     // 8: v8, 16: v16) the fastest kernel variant (swar_tune at start-up; engine_swar.inc)
     int swar;
-    const GpuKernel *k_qx8, *k_sumsplit, *k_swar[4][SWAR_NV], *k_swar3[4][SWAR_NV];   // q4s (fmt 6), q3s (fmt 8)
+    const GpuKernel *k_qx8, *k_sumsplit, *k_swar[6][SWAR_NV], *k_swar3[6][SWAR_NV];   // q4s (fmt 6), q3s (fmt 8)
     // 8 tokens a read (shaders/swar8.h); NULL: not in kernels.bin, or /data/garlic_lotes.txt = 0
     const GpuKernel *k_swar8[SWAR8_NV], *k_swar38[SWAR8_NV];
     const GpuKernel *k_swar16[SWAR16_NV], *k_swar316[SWAR16_NV];
     const GpuKernel *k_swar_gemm[SWAR_GEMM_NV], *k_swar3_gemm[SWAR_GEMM_NV];
     uint64_t x8, dx8, init8, yp;
     uint64_t yp_rows, yp_floats;                 // split-K partial sums: max rows (1..8 tokens); total floats
-    struct { uint32_t rows, cols, fmt; uint8_t v[4], v8, v16, gemm[3]; } swar_tab[24];   // gemm[0..2]: 1+v for 16/32/64
+    struct { uint32_t rows, cols, fmt; uint8_t v[6], v8, v16, gemm[3]; } swar_tab[24];   // gemm[0..2]: 1+v for 16/32/64
     int swar_n;
     // Ternary Bonsai 2.5 27B (model.idx "PMT5", engine_t27.inc): ternary matrices (fmt 9) on a rotated input, the
     // embedding rows on the disk (fmt 10), lm_head's rare rows on the disk with one probe row per group of them

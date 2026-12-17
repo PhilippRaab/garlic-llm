@@ -17,8 +17,8 @@
 #define CB_CHUNK 4096
 #define CB_CHUNKS 64            // 64 * 4096 >= 248070 (the 9B's vocabulary)
 #define CB_PER 64               // candidates kept per chunk
-#define CB_SLOTS 8
-#define CB_DRAFT 7
+#define CB_SLOTS 12
+#define CB_DRAFT 11
 #define CB_PMAX 0                               // float [slot][chunk]: the chunk's top logit
 #define CB_CNT (CB_SLOTS * CB_CHUNKS)           // uint [slot][chunk]: its candidates (> CB_PER: too many)
 #define CB_TOP (2 * CB_SLOTS * CB_CHUNKS)       // float [slot]: the row's top logit

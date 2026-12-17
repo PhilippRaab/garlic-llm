@@ -446,6 +446,17 @@ static int engine_spec_step(MockEngine* e, uint32_t tk, int pos0, float temperat
 static int caches_freed;   // (ui.c's: the modal screens' copies given back, before a request is read once more)
 static void ui_free_caches(void) { caches_freed++; }
 
+#include <pthread.h>
+typedef pthread_t OrbisPthread;
+typedef pthread_attr_t OrbisPthreadAttr;
+static int scePthreadAttrInit(OrbisPthreadAttr* a) { return pthread_attr_init(a); }
+static int scePthreadAttrSetstacksize(OrbisPthreadAttr* a, size_t n) { return pthread_attr_setstacksize(a, n < 131072 ? 131072 : n); }
+static int scePthreadCreate(OrbisPthread* t, OrbisPthreadAttr* a, void* (*fn)(void*), void* arg, const char* nm) {
+    (void)nm;
+    return pthread_create(t, a, fn, arg);
+}
+static int scePthreadJoin(OrbisPthread t, void** r) { return pthread_join(t, r); }
+
 // Allocations of api_proto.c and api_run.inc: the fail_alloc_at-th one fails (0: none)
 static int fail_alloc_at, alloc_n;
 static int alloc_fails(void) { return fail_alloc_at && ++alloc_n == fail_alloc_at; }

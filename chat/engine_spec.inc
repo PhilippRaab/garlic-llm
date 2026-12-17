@@ -18,7 +18,7 @@
 //      at least theta (draft_sample stops the chain and the gated kernels skip the rest).
 // The prompt (engine_run, batched) also feeds the head with its pairs, so the draft sees the whole conversation.
 
-#define SPEC_KMAX 3
+#define SPEC_KMAX 5
 #define SPEC_ROWS PF_ROWS            // rows of the MTP buffers (a prompt batch)
 #define ST_STOP 0
 #define ST_K 1
@@ -51,8 +51,9 @@
 #define FAST_DELTA 32     // the delta rule in twice the groups, its output's norm straight to int8
 #define FAST_LONG 64      // the attention of long contexts: every row and q head of a kv head at once (engine_attn.inc)
 #define FAST_ALL 127
-#define CB_WORDS (2 * 8 * 64 + 64 + 8 * 64 * 64)   // the candidate lists (shaders/verify.h CB_WORDS)
-#define CB_DRAFT 7
+#define CB_SLOTS 12
+#define CB_WORDS (2 * CB_SLOTS * 64 + 64 + CB_SLOTS * 64 * 64)   // the candidate lists (shaders/verify.h CB_WORDS)
+#define CB_DRAFT 11
 #define CB_CHUNK 4096
 // blocks `part` holds per head (engine.c part_seq, TQ_MAX_BLOCKS): 512 with a kernels.bin that addresses 32K (tq32),
 // 1024 with one that addresses 64K (tq64)
@@ -83,7 +84,7 @@ typedef struct {
     uint32_t fast;                // FAST_* on
     int nocommit;                 // (spec_vtest: the verification without its commit)
     uint64_t cb, tab;             // candidate lists; the commit's table of DeltaNet pointers (4 per layer)
-    double v_gpu[SPEC_KMAX + 1];  // GPU seconds of the last verification of 1..4 rows (spec_wait)
+    double v_gpu[SPEC_KMAX + 1];  // GPU seconds of the last verification of 1..6 rows (spec_wait)
     // statistics since the last spec_stats_reset
     uint64_t cycles, proposed, kept, tokens;
     double gpu_v, gpu_d, wall, wall_v, wall_d;
@@ -199,8 +200,8 @@ int spec_init(Engine* e, const char* dir) {
                 s->fast &= ~FAST_COMMIT;
         }
     }
-    s->theta = e->neo ? 0.35f : 0.5f;   // Neo: lower theta (0.35) since 4-row swar_mv4 verify is nearly free; K 3 Neo / 2 Base
-    s->kmax = e->neo ? 3 : 2;
+    s->theta = e->neo ? 0.35f : 0.5f;   // Neo: lower theta (0.35) since 6-row swar_mv6 verify is nearly free; K 5 Neo / 2 Base
+    s->kmax = e->neo ? 5 : 2;
     {   // /data/garlic_spec.txt: "<kmax> <theta>" (kmax 0 = off)
         char* f = (char*)read_file("/data/garlic_spec.txt", &sz);
         if (f && sz) {
@@ -1070,7 +1071,7 @@ static void spec_profile(Engine* e) {
             int nr = 0;
             double gpu = 0, sum = 0, wall = 0;
             uint32_t disp = 0, ksum = 0;
-            static const uint32_t rows[4] = {100, 137, 174, 211};
+            static const uint32_t rows[6] = {100, 137, 174, 211, 248, 285};
             for (int rep = 0; rep < R; rep++) {
                 float th = s->theta;
                 s->theta = 0.0f;
