@@ -3144,14 +3144,20 @@ int main(void) {
     for (;;) {
         api_console_busy(generating);   // (for GET /health; the modes below that keep the model say so before)
 #ifndef GARLIC_4B
-        if (dual && !generating && !in_voice_mode && api_switch_wanted()) dual_switch_api();
+        if (dual && !generating && !in_voice_mode && api_switch_wanted()) {
+            api_conv_bg_stop();
+            dual_switch_api();
+        }
 #endif
         ApiJob* api_job_now = !generating && !in_voice_mode ? api_take() : NULL;
         if (api_job_now) {   // an API request: the model answers it now, the chat waits
+            api_conv_bg_stop();
             api_job(api_job_now);
             api_done(api_job_now);
-            if (!api_waiting()) api_conv_keep();   // (defer disk park when another request is already queued)
+            if (!api_waiting()) api_conv_bg_schedule();   // (idle-debounced, abortable background disk park)
             prev = read_buttons();   // (a button still held from the wait is not a new press)
+        } else if (!generating && !in_voice_mode && !api_waiting()) {
+            api_conv_bg_tick();
         }
         uint32_t buttons = read_buttons();
         uint32_t pressed = buttons & ~prev;
@@ -3160,11 +3166,13 @@ int main(void) {
             if (pressed & ORBIS_PAD_BUTTON_CIRCLE) finish_turn(0);
             else generate_one();
         } else if (pressed & ORBIS_PAD_BUTTON_OPTIONS) {   // (1.21) Settings
+            api_conv_bg_stop();
             api_console_busy(1);
             settings_run();
             prev = read_buttons();
         } else if (pressed & ORBIS_PAD_BUTTON_CROSS) {
             static char text[2048];
+            api_conv_bg_stop();
             api_console_busy(1);
             if (keyboard(text, 1500, 0)) {
                 say("user wrote %d bytes", (int)strlen(text));
@@ -3175,19 +3183,23 @@ int main(void) {
 #ifdef GARLIC_27B
             toast(S_ASR_OFF);   // (the 27B mode has no voice: its memory went to the model)
 #else
+            api_conv_bg_stop();
             api_console_busy(1);
             voice_mode();
             prev = read_buttons();
 #endif
         } else if ((pressed & ORBIS_PAD_BUTTON_R1) && code_msg() >= 0) {
+            api_conv_bg_stop();
             api_console_busy(1);
             run_python();
             prev = read_buttons();
         } else if (pressed & ORBIS_PAD_BUTTON_SQUARE) {
+            api_conv_bg_stop();
             api_console_busy(1);
             push_to_talk();
             prev = read_buttons();
         } else if (pressed & ORBIS_PAD_BUTTON_TRIANGLE) {
+            api_conv_bg_stop();
             msgs_clear();
             pos = 0;
             need_close = 0;
@@ -3197,6 +3209,7 @@ int main(void) {
         else if ((pressed & ORBIS_PAD_BUTTON_L3) && !(buttons & PAD_DIRS)) api_toggle();   // (not while scrolling)
         if (!generating && !(buttons & (ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_DOWN))) hist_ahead(8);
         if (!generating && inj_ask_ready) {   // (test aid: "ask" in /data/garlic_keys.txt)
+            api_conv_bg_stop();
             say("user wrote %d bytes (test file)", (int)strlen(inj_ask));
             start_turn(inj_ask);
             inj_ask_ready = 0;

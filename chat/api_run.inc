@@ -563,6 +563,88 @@ static void api_conv_keep(void) {
         say("api: %s", api_conv.note[0] ? api_conv.note : "the conversation could not be kept on the disk");
 }
 
+#ifndef API_RUN_TEST
+// Idle-debounced, abortable background conv_disk writer so saving never blocks incoming API requests.
+static OrbisPthread api_conv_bg_th;
+static int api_conv_bg_made, api_conv_bg_pending;
+static volatile int api_conv_bg_done, api_conv_bg_abort;
+static int api_conv_bg_n, api_conv_bg_res;
+static uint64_t api_conv_bg_buf;
+static double api_conv_bg_due, api_conv_bg_t0, api_conv_bg_secs;
+
+static void* api_conv_bg_main(void* arg) {
+    (void)arg;
+    api_conv.abort = &api_conv_bg_abort;
+    api_conv_bg_res = conv_save(&api_conv, api_snap_ids, (uint32_t)api_conv_bg_n,
+                                (const void*)(uintptr_t)api_conv_bg_buf, engine_conv_runs, &eng);
+    api_conv.abort = NULL;
+    api_conv_bg_secs = now() - api_conv_bg_t0;
+    __sync_synchronize();
+    api_conv_bg_done = 1;
+    return NULL;
+}
+
+static void api_conv_bg_finish(void) {
+    if (!api_conv_bg_made) return;
+    scePthreadJoin(api_conv_bg_th, NULL);
+    api_conv_bg_made = 0;
+    api_conv_bg_done = 0;
+    if (api_conv_bg_res == 0) {
+        api_conv_n = api_conv_bg_n;
+        say("api: the conversation (%d tokens) kept on the disk in %.2f s (bg); %u MiB there now",
+            api_conv_bg_n, api_conv_bg_secs, (unsigned)(conv_bytes(&api_conv) >> 20));
+    } else if (api_conv_bg_res == 1) {
+        api_conv_n = api_conv_bg_n;
+    } else if (api_conv_bg_res == -2) {
+        say("api: background disk save aborted after %.2f s for incoming work", api_conv_bg_secs);
+    } else if (api_conv_bg_res < 0) {
+        api_conv_n = api_conv_bg_n;
+        say("api: %s", api_conv.note[0] ? api_conv.note : "the conversation could not be kept on the disk");
+    }
+}
+
+static void api_conv_bg_stop(void) {
+    api_conv_bg_pending = 0;
+    if (!api_conv_bg_made) return;
+    api_conv_bg_abort = 1;
+    __sync_synchronize();
+    api_conv_bg_finish();
+}
+
+static void api_conv_bg_schedule(void) {
+    if (api_last_tool_call || api_snap_n < api_conv_min || api_snap_n == api_conv_n) return;
+    api_conv_bg_pending = 1;
+    api_conv_bg_due = now() + 2.5;   // 2.5 s idle debounce before touching HDD
+}
+
+static void api_conv_bg_tick(void) {
+    if (api_conv_bg_made && api_conv_bg_done) api_conv_bg_finish();
+    if (!api_conv_bg_pending || api_conv_bg_made || now() < api_conv_bg_due) return;
+    api_conv_bg_pending = 0;
+    if (api_last_tool_call || api_snap_n < api_conv_min || api_snap_n == api_conv_n ||
+        !api_conv_open() || !api_conv_fits())
+        return;
+#ifdef GARLIC_27B
+    if (eng.park_n != api_snap_n || !eng.park_buf) return;
+    uint64_t buf = eng.park_buf;
+#else
+    uint64_t buf = eng.asr.ws_begin;
+#endif
+    api_conv_bg_n = api_snap_n;
+    api_conv_bg_buf = buf;
+    api_conv_bg_abort = 0;
+    api_conv_bg_done = 0;
+    api_conv_bg_t0 = now();
+    OrbisPthreadAttr attr;
+    scePthreadAttrInit(&attr);
+    scePthreadAttrSetstacksize(&attr, 64 << 10);
+    if (scePthreadCreate(&api_conv_bg_th, &attr, api_conv_bg_main, NULL, "garlic_conv") == 0)
+        api_conv_bg_made = 1;
+    else
+        api_conv_keep();   // fallback if thread creation fails
+}
+#endif
+
 // Reads the prompt (n ids), starting from the saved state where the prompt begins with it. Returns as api_read.
 static int api_read_prompt(int fd, int n, int head, int tool_turn, float temp, int* cached) {
     int same = 0, hit = 0;

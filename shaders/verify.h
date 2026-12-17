@@ -789,6 +789,79 @@ void delta_rows_vs(global const float* x, global const float* A, global const fl
     }
 }
 
+// 4-way dv sharding for 36-CU PS4 Pro Neo: 128 1-wave groups (4 per value head) with zero cross-wave barriers.
+kernel __attribute__((reqd_work_group_size(64, 1, 1)))
+void delta_rows_vs4(global const float* x, global const float* A, global const float* dt_bias, global const float* S_all,
+                    global float* oraw, uint n_kh, uint n_vh, uint ldx, uint rows) {
+    local float qs[DK], ks[DK];
+    local float rq[128], rk[128];
+    local float red[64];
+    uint h = GID >> 2, part = GID & 3, t = LID, kh = h / (n_vh / n_kh);
+    uint kd = n_kh * DK, vd = n_vh * DV;
+    uint c = t & 31, vi = part * 32 + c, k0 = (t >> 5) * 64;
+    global const float* S = S_all + (ulong)h * DK * DV + (ulong)k0 * DV + vi;
+    float st[64];
+#pragma unroll
+    for (uint i = 0; i < 64; i++) st[i] = S[(ulong)i * DV];
+    float Ah = A[h], dth = dt_bias[h];
+    for (uint r = 0; r < rows; r++) {
+        global const float* xr = x + (ulong)r * ldx;
+        global const float* vin = xr + 2 * kd + h * DV;
+        float b = xr[2 * kd + 2 * vd + h], a = xr[2 * kd + 2 * vd + n_vh + h];
+
+        float q0 = xr[kh * DK + t], q1 = xr[kh * DK + t + 64];
+        float k0v = xr[kd + kh * DK + t], k1v = xr[kd + kh * DK + t + 64];
+        rq[t] = q0 * q0; rq[t + 64] = q1 * q1;
+        rk[t] = k0v * k0v; rk[t + 64] = k1v * k1v;
+        BARRIER();
+        float sq = (rq[c] + rq[c + 64]) + (rq[c + 32] + rq[c + 96]);
+        float sk = (rk[c] + rk[c + 64]) + (rk[c + 32] + rk[c + 96]);
+#ifdef __AMDGCN__
+#define VS4_XOR(v, s) v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 31 | ((s) << 10)))
+        VS4_XOR(sq, 16); VS4_XOR(sq, 8); VS4_XOR(sq, 4); VS4_XOR(sq, 2); VS4_XOR(sq, 1);
+        VS4_XOR(sk, 16); VS4_XOR(sk, 8); VS4_XOR(sk, 4); VS4_XOR(sk, 2); VS4_XOR(sk, 1);
+#undef VS4_XOR
+#else
+        for (uint s = 64; s > 0; s >>= 1) {
+            if (t < s) rq[t] += rq[t + s], rk[t] += rk[t + s];
+            BARRIER();
+        }
+        sq = rq[0]; sk = rk[0];
+#endif
+        float qnrm = rsq(sq + 1e-6f) * 0.08838834764831845f;
+        float knrm = rsq(sk + 1e-6f);
+        qs[t] = q0 * qnrm; qs[t + 64] = q1 * qnrm;
+        ks[t] = k0v * knrm; ks[t + 64] = k1v * knrm;
+        BARRIER();
+
+        float beta = 1.0f / (1.0f + exp_(-b));
+        float sp = a + dth;
+        sp = sp > 20.0f ? sp : __builtin_log2f(1.0f + exp_(sp)) * 0.69314718f;
+        float decay = exp_(Ah * sp);
+
+        float kv = 0.0f;
+#pragma unroll
+        for (uint i = 0; i < 64; i++) {
+            st[i] = st[i] * decay;
+            kv += st[i] * ks[k0 + i];
+        }
+        red[t] = kv;
+        BARRIER();
+        float delta = (vin[vi] - (red[c] + red[c + 32])) * beta;
+        BARRIER();
+        float o = 0.0f;
+#pragma unroll
+        for (uint i = 0; i < 64; i++) {
+            st[i] += ks[k0 + i] * delta;
+            o += st[i] * qs[k0 + i];
+        }
+        red[t] = o;
+        BARRIER();
+        if (t < 32) oraw[(ulong)r * vd + h * DV + vi] = red[c] + red[c + 32];
+        BARRIER();
+    }
+}
+
 // The end of delta_rows_v for the output of delta_rows_vs: out = rmsnorm(o) * w * silu(z) per value head, in the int8
 // form of the out projection's input (quant_x8's blocks of 32). Group = row * n_vh + head, 128 threads = columns.
 kernel __attribute__((reqd_work_group_size(128, 1, 1)))

@@ -434,15 +434,17 @@ static int load_kernels(Engine* e, const char* dir) {
     if (e->pf && e->neo) {
         e->k_deltar_split = kernel_opt(e, e->state8 ? "delta_rows_q8_split" :
                                          e->state16 ? "delta_rows_h_split" : "delta_rows_split");
+        e->k_deltar_split4 = !e->state8 && !e->state16 ? kernel_opt(e, "delta_rows_split4") : NULL;
         e->k_deltar_norm = kernel_opt(e, "delta_rows_norm");
     }
     if (e->t27 && e->state8 && e->dk == 128 && e->dv == 128 && e->k_deltar_norm)
         e->k_delta_decode_q8 = kernel_opt(e, "delta_rows_q8_decode");
-    // (the fused forms of verify.h, when kernels.bin has them: the norm, SiLU and gate of a batch straight to the
+    // (the fused forms of verify.h, when kernels.bin has them: the norm, SiLU, gate and gnorm of a batch straight to the
     // int8 activations of the SWAR product that follows, without the float rows' round-trip)
     e->k_rmsq8 = kernel_opt(e, "rmsnorm_q8_rows");
     e->k_siluq8 = kernel_opt(e, "silu_q8_rows");
     e->k_sigq8 = kernel_opt(e, "sig_q8_rows");
+    e->k_gnq8 = kernel_opt(e, "gnorm_q8");
     e->k_deltar_wy = kernel_opt(e, "delta_wy_rows");
     {   // /data/garlic_pf.txt = 0: the prompt token by token again, without rebuilding (the 16K context stays)
         size_t fs;
@@ -1384,18 +1386,33 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
                          args(e, "ppppppuufuup", e->pf_a, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->pf_h,
                               e->n_kh, e->n_vh, (double)e->eps, ld, n, e->pf_wy),
                          e->n_vh, 256);
+                mmr(e, b + 7, e->pf_h, e->pf_x, n, 1);
             } else {
-                int split = e->k_deltar_split && e->k_deltar_norm;
-                dispatch(e, split ? e->k_deltar_split : deltar,
+                int split4 = e->k_deltar_split4 && (e->k_gnq8 || e->k_deltar_norm);
+                int split = split4 || (e->k_deltar_split && (e->k_gnq8 || e->k_deltar_norm));
+                const GpuKernel* dk = split4 ? e->k_deltar_split4 : split ? e->k_deltar_split : deltar;
+                uint32_t dgroups = split4 ? 4 * e->n_vh : split ? 2 * e->n_vh : e->n_vh;
+                uint32_t dthr = split4 ? 64 : split ? 128 : 256;
+                dispatch(e, dk,
                          args(e, "ppppppuufuu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->pf_h, e->n_kh,
                               e->n_vh, (double)e->eps, ld, n),
-                         split ? 2 * e->n_vh : e->n_vh, split ? 128 : 256);
-                if (split)
-                    dispatch(e, e->k_deltar_norm,
-                             args(e, "pppuufu", e->pf_a, W(e, b + 6), e->pf_h, e->n_kh, e->n_vh, (double)e->eps, ld),
+                         dgroups, dthr);
+                if (split && e->k_gnq8 && e->dv == 128 && e->dk == 128 &&
+                    (e->t[b + 7].fmt == 6 || e->t[b + 7].fmt == 8)) {
+                    dispatch(e, e->k_gnq8,
+                             args(e, "pppuuufppp", e->pf_h, e->pf_a, W(e, b + 6), e->n_kh, e->n_vh, ld,
+                                  (double)e->eps, e->x8, e->dx8, e->init8),
                              n * e->n_vh, 128);
+                    swar_groups(e, &e->t[b + 7], W(e, b + 7), n, e->pf_x, 1, 0);
+                } else {
+                    if (split)
+                        dispatch(e, e->k_deltar_norm,
+                                 args(e, "pppuufu", e->pf_a, W(e, b + 6), e->pf_h, e->n_kh, e->n_vh, (double)e->eps,
+                                      ld),
+                                 n * e->n_vh, 128);
+                    mmr(e, b + 7, e->pf_h, e->pf_x, n, 1);
+                }
             }
-            mmr(e, b + 7, e->pf_h, e->pf_x, n, 1);
         } else {       // full attention: q | k | v | gate for all, then norms + RoPE + cache and attention per token
             uint32_t ld = e->t[b + 4].rows, nq = e->n_heads * e->head_dim, G = e->n_heads + 2 * e->n_kv, n_att = n;
             double sc = 1.0 / sqrt((double)e->head_dim);

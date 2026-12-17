@@ -389,18 +389,35 @@ static inline void delta_row(global const float* xr, global float* out, private 
                              float Ah, float dth, float gwt, float eps) {
     uint t = LID, j = t & (DK - 1);
     int split = cols != DV;
-    float val = xr[(t < DK ? 0 : kd) + kh * DK + j], kval = 0.0f;
-    red[t] = val * val;
-    if (split) {
-        kval = xr[kd + kh * DK + j];
-        red[t + DK] = kval * kval;
+    if (2 * cols < DK) {
+        float q0 = xr[kh * DK + t], q1 = xr[kh * DK + t + 64];
+        float k0v = xr[kd + kh * DK + t], k1v = xr[kd + kh * DK + t + 64];
+        red[t] = q0 * q0;
+        red[t + 64] = q1 * q1;
+        red[t + DK] = k0v * k0v;
+        red[t + DK + 64] = k1v * k1v;
+        delta_reduce_ready(red, t, 2 * DK, 2 * cols);
+        float qnrm = rsq(delta_sum128(red, t) + 1e-6f) * 0.08838834764831845f;
+        float knrm = rsq(delta_sum128(red + DK, t) + 1e-6f);
+        qs[t] = q0 * qnrm;
+        qs[t + 64] = q1 * qnrm;
+        ks[t] = k0v * knrm;
+        ks[t + 64] = k1v * knrm;
+        BARRIER();
+    } else {
+        float val = xr[(t < DK ? 0 : kd) + kh * DK + j], kval = 0.0f;
+        red[t] = val * val;
+        if (split) {
+            kval = xr[kd + kh * DK + j];
+            red[t + DK] = kval * kval;
+        }
+        delta_reduce_ready(red, t, 2 * DK, 2 * cols);
+        float nrm = rsq(delta_sum128(red + (t & DK), t) + 1e-6f);
+        if (t < DK) qs[j] = val * nrm * 0.08838834764831845f;   // 1 / sqrt(128)
+        else ks[j] = val * nrm;
+        if (split) ks[j] = kval * rsq(delta_sum128(red + DK, t) + 1e-6f);
+        BARRIER();
     }
-    delta_reduce_ready(red, t, 2 * DK, 2 * cols);
-    float nrm = rsq(delta_sum128(red + (t & DK), t) + 1e-6f);
-    if (t < DK) qs[j] = val * nrm * 0.08838834764831845f;   // 1 / sqrt(128)
-    else ks[j] = val * nrm;
-    if (split) ks[j] = kval * rsq(delta_sum128(red + DK, t) + 1e-6f);
-    BARRIER();
 
     float b = xr[2 * kd + 2 * vd + h], a = xr[2 * kd + 2 * vd + n_vh + h];
     float beta = 1.0f / (1.0f + exp_(-b));
@@ -465,6 +482,7 @@ DELTA_FP_ROWS(delta_rows, float, DV)
 
 #ifdef DELTA_SPLIT_ROWS
 DELTA_FP_ROWS(delta_rows_split, float, DV / 2)
+DELTA_FP_ROWS(delta_rows_split4, float, DV / 4)
 
 // Columns are independent until the output RMS. One group joins both shards
 // for each (row, head), after the state-update dispatch has finished.

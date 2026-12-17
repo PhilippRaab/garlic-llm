@@ -16,10 +16,10 @@ static const char* const swar8_names[SWAR8_NV] = {"w8", "w8_r4", "w4_r2_o5", "w8
 static const uint32_t swar8_waves[SWAR8_NV] = {8, 8, 4, 8, 4, 4}, swar8_split[SWAR8_NV] = {1, 1, 1, 2, 1, 1};
 static const char* const swar16_names[SWAR16_NV] = {"w4_r4", "w8_r4"};
 static const uint32_t swar16_waves[SWAR16_NV] = {4, 8};
-static const char* const swar_gemm_names[SWAR_GEMM_NV] = {"16", "16_r64", "16_s2", "16_s4", "32"};
-static const uint32_t swar_gemm_tr[SWAR_GEMM_NV] = {128, 64, 128, 128, 128};
-static const uint32_t swar_gemm_tn[SWAR_GEMM_NV] = {16, 16, 16, 16, 32};
-static const uint32_t swar_gemm_split[SWAR_GEMM_NV] = {1, 1, 2, 4, 1};
+static const char* const swar_gemm_names[SWAR_GEMM_NV] = {"16", "16_r64", "16_s2", "16_s4", "32", "32_s2", "32_s4"};
+static const uint32_t swar_gemm_tr[SWAR_GEMM_NV] = {128, 64, 128, 128, 128, 128, 128};
+static const uint32_t swar_gemm_tn[SWAR_GEMM_NV] = {16, 16, 16, 16, 32, 32, 32};
+static const uint32_t swar_gemm_split[SWAR_GEMM_NV] = {1, 1, 2, 4, 1, 2, 4};
 
 int swar_fixed = -1;   // (tests: >= 0 forces one variant for every shape and token count, so n tokens sum like 1;
                        //  no groups of 8 or 16 then)
@@ -70,7 +70,7 @@ static const GpuKernel* swar_gemm_kernel(Engine* e, const Tensor* t, int v, uint
     if (!k) return NULL;
     uint32_t tr = swar_gemm_tr[v], tn = swar_gemm_tn[v], S = swar_gemm_split[v];
     if (t->rows % tr || n < tn || n % tn) return NULL;
-    uint32_t col_align = S > 1 ? 64u * S : (tn == 32 ? 32u : 64u);
+    uint32_t col_align = (tn == 32 ? 32u : 64u) * S;
     if (t->cols % col_align) return NULL;
     uint64_t yp_cap = e->yp_floats ? e->yp_floats : 16ull * e->yp_rows;
     if (S > 1 && (uint64_t)S * n * t->rows > yp_cap) return NULL;

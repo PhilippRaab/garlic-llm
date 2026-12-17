@@ -159,9 +159,13 @@ typedef struct {
     uint8_t* buf;
     size_t n, at;    // writing: n bytes wait in buf. Reading: buf holds n bytes of the file, `at` of them taken
     uint32_t crc;    // of what went through since it was last set to 0
+    volatile int* abort;
 } Io;
 
+static inline int conv_aborted(const Conv* c) { return c && c->abort && *c->abort; }
+
 static int io_flush(Io* io) {
+    if (io->abort && *io->abort) io->err = 1;
     if (io->n && !io->err && os_write(io->fd, io->buf, io->n)) io->err = 1;
     io->n = 0;
     return io->err;
@@ -171,6 +175,10 @@ static int io_put(void* v, void* addr, uint64_t bytes) {
     Io* io = v;
     const uint8_t* p = addr;
     while (bytes && !io->err) {
+        if (io->abort && *io->abort) {
+            io->err = 1;
+            break;
+        }
         size_t k = CONV_BUF - io->n < bytes ? CONV_BUF - io->n : (size_t)bytes;
         memcpy(io->buf + io->n, p, k);
         io->crc = conv_crc32(io->crc, io->buf + io->n, k);   // (of the copy: the cache's own memory is read once)
@@ -514,6 +522,10 @@ int conv_save(Conv* c, const uint32_t* ids, uint32_t n, const void* state, ConvR
         note(c, "not kept on the disk: no memory for the buffer", 0, 0, 0);
         return -1;
     }
+    if (conv_aborted(c)) {
+        free(buf);
+        return -2;
+    }
     for (int i = 0; i < n_leave; i++) slot_remove(c, leave[i]);
     if (s < 0 && c->slot[t].used) slot_remove(c, t);
 
@@ -523,8 +535,8 @@ int conv_save(Conv* c, const uint32_t* ids, uint32_t n, const void* state, ConvR
     path_of(c, t, "pt.tmp", tmp);
     uint64_t nonce = s >= 0 ? c->slot[s].nonce : new_nonce(ids, n);
     // 1. the cache: its new positions at the end of the file (or a new file), synced
-    Io io = {.fd = os_create(kv, s < 0), .buf = buf};
-    int ok = io.fd >= 0;
+    Io io = {.fd = os_create(kv, s < 0), .buf = buf, .abort = c->abort};
+    int ok = io.fd >= 0 && !conv_aborted(c);
     if (ok && s >= 0) {
         int64_t at = (int64_t)c->slot[s].kv_bytes;
         ok = os_lseek(io.fd, at, SEEK_SET) == at;
@@ -534,7 +546,7 @@ int conv_save(Conv* c, const uint32_t* ids, uint32_t n, const void* state, ConvR
         k.crc = conv_crc32(0, &k, sizeof(k) - 4);
         ok = !io_put(&io, &k, sizeof(k));
     }
-    for (uint32_t pos = from; ok && pos < n;) {
+    for (uint32_t pos = from; ok && !conv_aborted(c) && pos < n;) {
         uint32_t k = n - pos < CONV_CHUNK ? n - pos : CONV_CHUNK;
         KvPiece pc = {pos, k, piece_crc(pos, k, nonce)};
         ok = !io_put(&io, &pc, sizeof(pc));
@@ -544,16 +556,16 @@ int conv_save(Conv* c, const uint32_t* ids, uint32_t n, const void* state, ConvR
         ok = ok && !io_put(&io, &crc, 4);
         pos += k;
     }
-    ok = ok && !io_flush(&io);
+    ok = ok && !conv_aborted(c) && !io_flush(&io);
     if (ok && s >= 0 && cut(1)) (void)os_ftruncate(io.fd, (int64_t)kv_new);   // (what an older cut left past the end)
-    ok = ok && !os_sync(io.fd);
+    ok = ok && !conv_aborted(c) && !os_sync(io.fd);
     if (io.fd >= 0) close(io.fd);
     // 2. the point of return, whole under another name; 3. renamed over the old one
-    if (ok) {
+    if (ok && !conv_aborted(c)) {
         PtHead h = {.format = CONV_FORMAT, .head_bytes = sizeof(PtHead), .sig = c->sig, .nonce = nonce,
                     .kv_bytes = kv_new, .n = n, .state_bytes = c->sig.state_bytes};
         memcpy(h.magic, PT_MAGIC, 8);
-        io = (Io){.fd = os_create(tmp, 1), .buf = buf};
+        io = (Io){.fd = os_create(tmp, 1), .buf = buf, .abort = c->abort};
         ok = io.fd >= 0 && !io_put(&io, &h, sizeof(h));   // (its place: written again below, with the checksums)
         io.crc = 0;
         ok = ok && !io_put(&io, (void*)(uintptr_t)ids, 4ull * n);
@@ -561,15 +573,19 @@ int conv_save(Conv* c, const uint32_t* ids, uint32_t n, const void* state, ConvR
         ok = ok && !io_put(&io, (void*)(uintptr_t)state, h.state_bytes);
         h.state_crc = io.crc;
         h.crc = conv_crc32(0, &h, sizeof(h) - 4);
-        ok = ok && !io_flush(&io) && os_lseek(io.fd, 0, SEEK_SET) == 0 && !os_write(io.fd, &h, sizeof(h)) &&
-             !os_sync(io.fd);
+        ok = ok && !conv_aborted(c) && !io_flush(&io) && os_lseek(io.fd, 0, SEEK_SET) == 0 &&
+             !os_write(io.fd, &h, sizeof(h)) && !conv_aborted(c) && !os_sync(io.fd);
         if (io.fd >= 0) close(io.fd);
-        ok = ok && !os_rename(tmp, pt);
+        ok = ok && !conv_aborted(c) && !os_rename(tmp, pt);
+    } else {
+        ok = 0;
     }
     free(buf);
     if (!ok) {
+        int aborted = conv_aborted(c);
         os_unlink(tmp);
         if (s < 0) os_unlink(kv);   // (a new slot: nothing of it stays. One that was added to stands as it was)
+        if (aborted) return -2;
         note(c, "not kept on the disk: the %llu tokens could not be written", n, 0, 0);
         return -1;
     }

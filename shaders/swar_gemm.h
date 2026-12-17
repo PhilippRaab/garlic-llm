@@ -203,12 +203,18 @@ static inline __attribute__((always_inline))
 void swar_gemm32(global const uint* restrict w, global const half2v* restrict sc,
                  global const int* restrict x8, global const float* restrict dx,
                  global const int* restrict init, global float* restrict y,
-                 uint cols, uint rows, uint acc, local SwarGemm32Slab* lds, uint bits) {
-    uint nb = cols / 32, tile = GID % (rows / 128), t0 = GID / (rows / 128) * 32;
+                 uint cols, uint rows, uint acc_or_count, local SwarGemm32Slab* lds,
+                 uint bits, uint split) {
+    uint nb = cols / 32;
+    uint split_id = split > 1 ? GID % split : 0;
+    uint g = split > 1 ? GID / split : GID;
+    uint tile = g % (rows / 128), t0 = g / (rows / 128) * 32;
+    uint b_start = split > 1 ? (nb / split) * split_id : 0;
+    uint b_end = split > 1 ? b_start + (nb / split) : nb;
     uint r = LID & 31, token = (LID >> 5) * 4;
     float4v out[4] = {0};
-    for (uint b = 0; b < nb; b++) {
-        local SwarGemm32Slab* slab = lds + (b & 1);
+    for (uint b = b_start; b < b_end; b++) {
+        local SwarGemm32Slab* slab = lds + ((b - b_start) & 1);
         ulong block = (ulong)tile * nb + b;
         uint xt = t0 + (LID >> 3);
         slab->x[LID] = ((global const int4v*)(x8 + (ulong)xt * cols + b * 32))[LID & 7];
@@ -260,10 +266,11 @@ void swar_gemm32(global const uint* restrict w, global const half2v* restrict sc
             out[t] += p * (scales * dx_arr[t]);
         }
     }
+    ulong base_off = split > 1 ? (ulong)split_id * acc_or_count : 0;
     _Pragma("unroll") for (uint t = 0; t < 4; t++) {
-        global float* dst = y + (ulong)(t0 + token + t) * rows + tile * 128 + r;
+        global float* dst = y + base_off + (ulong)(t0 + token + t) * rows + tile * 128 + r;
         float4v v = out[t] * (float4v)(1.0f, 1.0f, 1.0f / 65536.0f, 1.0f / 65536.0f);
-        if (acc) v += (float4v)(dst[0], dst[32], dst[64], dst[96]);
+        if (split == 1 && acc_or_count) v += (float4v)(dst[0], dst[32], dst[64], dst[96]);
         dst[0] = v.x;
         dst[32] = v.y;
         dst[64] = v.z;
@@ -370,14 +377,17 @@ SWAR_GEMM16_KERNEL(swar_gemm16_q3s, 3, 1)
 SWAR_GEMM16_KERNEL(swar_gemm16_s2_q4s, 4, 2)
 SWAR_GEMM16_KERNEL(swar_gemm16_s4_q4s, 4, 4)
 
-#define SWAR_GEMM32_KERNEL(NAME, BITS)                                                                              \
+#define SWAR_GEMM32_KERNEL(NAME, BITS, SPLIT)                                                                       \
     kernel __attribute__((reqd_work_group_size(256, 1, 1)))                                                          \
     void NAME(global const uint* restrict w, global const half2v* restrict sc, global const int* restrict x8,        \
               global const float* restrict dx, global const int* restrict init, global float* restrict y,            \
               uint cols, uint rows, uint acc, global const uint* gate) {                                            \
         local SwarGemm32Slab lds[2];                                                                                \
         if (gate && *gate) return;                                                                                  \
-        swar_gemm32(w, sc, x8, dx, init, y, cols, rows, acc, lds, BITS);                                            \
+        swar_gemm32(w, sc, x8, dx, init, y, cols, rows, acc, lds, BITS, SPLIT);                                     \
     }
-SWAR_GEMM32_KERNEL(swar_gemm32_q4s, 4)
-SWAR_GEMM32_KERNEL(swar_gemm32_q3s, 3)
+SWAR_GEMM32_KERNEL(swar_gemm32_q4s, 4, 1)
+SWAR_GEMM32_KERNEL(swar_gemm32_q3s, 3, 1)
+SWAR_GEMM32_KERNEL(swar_gemm32_s2_q4s, 4, 2)
+SWAR_GEMM32_KERNEL(swar_gemm32_s4_q4s, 4, 4)
+SWAR_GEMM32_KERNEL(swar_gemm32_s2_q3s, 3, 2)
