@@ -22,7 +22,7 @@ typedef struct {
 #define SWAR_NV 9    // the 1..4-token SWAR variants (engine_swar.inc swar_waves / swar_split)
 #define SWAR8_NV 6   // the 8-token SWAR variants (engine_swar.inc swar8_names)
 #define SWAR16_NV 2  // the 16-token SWAR variants (engine_swar.inc swar16_names)
-#define SWAR_GEMM_NV 5  // the 2D tiled SWAR GEMM variants (engine_swar.inc swar_gemm_names)
+#define SWAR_GEMM_NV 7  // the 2D tiled SWAR GEMM variants (engine_swar.inc swar_gemm_names)
 #define T27_NV 4     // the 1..3-token 27B fmt 20 decode variants (engine_t27.inc t27_vnames)
 
 typedef struct {
@@ -241,8 +241,8 @@ typedef struct {
     int pf, pf_off;               // batched prompt available; pf_off = 1: token by token (tests)
     uint64_t pf_x, pf_xn, pf_a, pf_h, pf_wy;
     const GpuKernel *k_mm4r, *k_mm3r, *k_rmsr, *k_silur, *k_sigr, *k_convr, *k_deltar;
-    const GpuKernel *k_deltar_split, *k_deltar_norm;  // optional Neo prefill pair for the model's state format
-    const GpuKernel *k_rmsq8, *k_siluq8, *k_sigq8;   // norm / SiLU / gate straight to int8 (verify.h), when in kernels.bin
+    const GpuKernel *k_deltar_split, *k_deltar_split4, *k_deltar_norm;  // optional Neo prefill pair for the model's state format
+    const GpuKernel *k_rmsq8, *k_siluq8, *k_sigq8, *k_gnq8;   // norm / SiLU / gate / gnorm straight to int8 (verify.h), when in kernels.bin
     const GpuKernel *k_deltar_wy, *k_deltar_wy_h, *k_deltar_wy_q8;
     double pf_seconds;            // GPU time of the last batched prompt (diagnostics)
     uint64_t submit_tsc;          // when the last submission went to the GPU (submit_go)

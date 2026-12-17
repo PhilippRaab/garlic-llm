@@ -60,6 +60,7 @@ typedef struct {
     ConvSlot slot[CONV_SLOTS_MAX];
     uint8_t order[CONV_SLOTS_MAX];   // the slots, most recently used first
     int removed;                     // files removed when it was opened (another model or version, half written)
+    volatile int* abort;             // optional: non-zero aborts an in-flight conv_save (returns -2, disk intact)
     char note[160];                  // why the last call kept or found nothing
 } Conv;
 

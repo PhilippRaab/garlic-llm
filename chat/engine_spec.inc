@@ -79,7 +79,7 @@ typedef struct {
     uint32_t stop_rows[4];
     uint64_t prof;                // GPU timestamps of spec_profile (one per dispatch)
     const GpuKernel *k_pmax, *k_cand, *k_accc, *k_drc, *k_rmsq, *k_siluq, *k_sigq, *k_convall, *k_deltaall, *k_qkr,
-        *k_attnr, *k_combr, *k_deltas, *k_gnq;
+        *k_attnr, *k_combr, *k_deltas, *k_deltas4, *k_gnq;
     uint32_t fast;                // FAST_* on
     int nocommit;                 // (spec_vtest: the verification without its commit)
     uint64_t cb, tab;             // candidate lists; the commit's table of DeltaNet pointers (4 per layer)
@@ -174,7 +174,9 @@ int spec_init(Engine* e, const char* dir) {
         s->k_convall = kern_opt(e, "conv_commit_all"), s->k_deltaall = kern_opt(e, "delta_commit_all");
         s->k_qkr = kern_opt(e, "qk_rope_cache_tq_rows"), s->k_attnr = kern_opt(e, "attn_part_tq_rows");
         s->k_combr = kern_opt(e, "attn_combine_tq_rows");
-        s->k_deltas = kern_opt(e, "delta_rows_vs"), s->k_gnq = kern_opt(e, "gnorm_q8");
+        s->k_deltas = kern_opt(e, "delta_rows_vs");
+        s->k_deltas4 = e->neo ? kern_opt(e, "delta_rows_vs4") : NULL;
+        s->k_gnq = kern_opt(e, "gnorm_q8");
         s->fast = FAST_ALL;
         char* f = (char*)read_file("/data/garlic_fast.txt", &sz);
         if (f && sz) {
@@ -197,7 +199,7 @@ int spec_init(Engine* e, const char* dir) {
                 s->fast &= ~FAST_COMMIT;
         }
     }
-    s->theta = 0.5f;   // the defaults: theta 0.5, K 3 on PS4 Pro (Neo), K 2 on Base PS4
+    s->theta = e->neo ? 0.35f : 0.5f;   // Neo: lower theta (0.35) since 4-row swar_mv4 verify is nearly free; K 3 Neo / 2 Base
     s->kmax = e->neo ? 3 : 2;
     {   // /data/garlic_spec.txt: "<kmax> <theta>" (kmax 0 = off)
         char* f = (char*)read_file("/data/garlic_spec.txt", &sz);
@@ -597,9 +599,16 @@ static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float 
             PROF_TAG("delta");
             if ((F & FAST_DELTA) && (e->t[b + 7].fmt == 6 || e->t[b + 7].fmt == 8)) {
                 // the raw output into pf_h, then its norm and gate straight to the int8 form of the out projection
-                dispatch(e, s->k_deltas,
-                         args(e, "pppppuuuu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, e->pf_h, e->n_kh, e->n_vh, ld, n),
-                         2 * e->n_vh, 128);
+                if (s->k_deltas4)
+                    dispatch(e, s->k_deltas4,
+                             args(e, "pppppuuuu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, e->pf_h, e->n_kh, e->n_vh, ld,
+                                  n),
+                             4 * e->n_vh, 64);
+                else
+                    dispatch(e, s->k_deltas,
+                             args(e, "pppppuuuu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, e->pf_h, e->n_kh, e->n_vh, ld,
+                                  n),
+                             2 * e->n_vh, 128);
                 dispatch(e, s->k_gnq,
                          args(e, "pppuuufppp", e->pf_h, e->pf_a, W(e, b + 6), e->n_kh, e->n_vh, ld, (double)e->eps, e->x8,
                               e->dx8, e->init8),
