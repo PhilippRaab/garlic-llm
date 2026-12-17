@@ -545,6 +545,8 @@ int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
         e->spread = 1;
         if (e->tq64 && (!eng_ctx_max || eng_ctx_max >= 8 * 8192)) e->max_seq = 8 * 8192;
         rows_setup(e, dir);
+    } else if (engine_is_9b(e)) {
+        rows_setup(e, dir);
     }
     uint32_t kc_n = e->t27 ? e->core.n_layers + e->ext_n_layers : e->n_layers;
     uint64_t layout_mark = e->next;
@@ -863,14 +865,10 @@ layout:;   // (again from here with 16K when 32K leaves too little)
         }
     }
 
-    if (e->pf && prefill_wy_kernel(e)) {
-        size_t fs;
-        char* wy_off = (char*)read_file("/data/garlic_wy.txt", &fs);
-        int off = wy_off && fs && wy_off[0] == '0';
-        free(wy_off);
+    if (e->pf && !(e->k_deltar_split && e->k_deltar_norm) && prefill_wy_kernel(e)) {
         uint64_t need = (uint64_t)e->n_vh * (4 * WY_ROWS * 128 + 128 * 128) * sizeof(float);
         uint64_t off_gpu = (e->next + 255) & ~255ull;
-        if (!off && need <= (8ull << 20) && off_gpu + need + ((uint64_t)eng_tail_mb << 20) <= e->mem_size)
+        if (need <= (8ull << 20) && off_gpu + need + ((uint64_t)eng_tail_mb << 20) <= e->mem_size)
             e->pf_wy = gpu_alloc(e, need);
     }
 
@@ -1378,7 +1376,8 @@ static void pfproj(Engine* e, uint32_t idx, uint64_t Y, uint32_t n, uint32_t acc
 static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t n, uint32_t pos0, int sample,
                     float inv_temp, uint32_t seed) {
     uint32_t H = e->hidden;
-    const GpuKernel* wy = n >= WY_ROWS && e->pf_wy ? prefill_wy_kernel(e) : NULL;
+    const GpuKernel* wy =
+        !(e->k_deltar_split && e->k_deltar_norm) && n >= WY_ROWS && e->pf_wy ? prefill_wy_kernel(e) : NULL;
     const GpuKernel* deltar = wy ? wy : e->state8 ? e->k_deltar_q8 : e->state16 ? e->k_deltar_h : e->k_deltar;
     if (e->cpu_embed) {
         dispatch(e, e->k_copy, args(e, "ppu", stage, e->pf_x, n * H), n * H / 256, 256);

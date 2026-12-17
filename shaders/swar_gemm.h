@@ -6,20 +6,29 @@
 // Each half wave computes 32 disjoint row-pair x 4-token microtiles with packed int24 MADs.
 #ifdef __AMDGCN__
 #define GEMM_MAD(a, p, x) __asm__("v_mad_i32_i24 %0, %1, %2, %0" : "+v"(a) : "v"(p), "v"(x))
-#define GEMM_WAVES_4 __attribute__((amdgpu_waves_per_eu(4, 6)))
 #define GEMM_WAVES_5 __attribute__((amdgpu_waves_per_eu(5, 6)))
 #else
 #define GEMM_MAD(a, p, x) ((a) = as_int(as_uint(a) + (p) * as_uint(x)))
-#define GEMM_WAVES_4
 #define GEMM_WAVES_5
 #endif
 
 typedef int gemm_int2 __attribute__((ext_vector_type(2)));
 typedef float gemm_float2 __attribute__((ext_vector_type(2)));
 
-// Pipelined 4-column microtile: two int4v activation loads in flight overlap v_mad_i32_i24 (4 ds_read2_b64).
-static inline void gemm_dot4(local const int4v* xb4, uint i, uint p0_0, uint p1_0, uint p0_1, uint p1_1, uint p0_2,
-                             uint p1_2, uint p0_3, uint p1_3, gemm_int2 dot[4]) {
+static inline void gemm_dot(local const int* xb, uint j, uint p0, uint p1, gemm_int2 dot[4]) {
+    _Pragma("unroll") for (uint t = 0; t < 4; t++) {
+        int x = xb[t * 32 + j];
+        GEMM_MAD(dot[t].x, p0, x);
+        GEMM_MAD(dot[t].y, p1, x);
+    }
+}
+
+// Pipelined q4s microtile: two int4v activation loads in flight overlap v_mad_i32_i24 (4 ds_read2_b64 vs 8 ds_read2_b32).
+static inline void gemm_dot_q4(local const int4v* xb4, uint i, uint q0, uint q1, gemm_int2 dot[4]) {
+    uint p0_0 = q0 & 0x000f000fu, p1_0 = q1 & 0x000f000fu;
+    uint p0_1 = (q0 >> 4) & 0x000f000fu, p1_1 = (q1 >> 4) & 0x000f000fu;
+    uint p0_2 = (q0 >> 8) & 0x000f000fu, p1_2 = (q1 >> 8) & 0x000f000fu;
+    uint p0_3 = (q0 >> 12) & 0x000f000fu, p1_3 = (q1 >> 12) & 0x000f000fu;
     int4v x0 = xb4[i], x1 = xb4[8 + i];
     GEMM_MAD(dot[0].x, p0_0, x0.x); GEMM_MAD(dot[0].y, p1_0, x0.x);
     GEMM_MAD(dot[0].x, p0_1, x0.y); GEMM_MAD(dot[0].y, p1_1, x0.y);
@@ -41,42 +50,21 @@ static inline void gemm_dot4(local const int4v* xb4, uint i, uint p0_0, uint p1_
     GEMM_MAD(dot[3].x, p0_3, x3.w); GEMM_MAD(dot[3].y, p1_3, x3.w);
 }
 
-static inline void gemm_dot_q4(local const int4v* xb4, uint i, uint q0, uint q1, gemm_int2 dot[4]) {
-    gemm_dot4(xb4, i, q0 & 0x000f000fu, q1 & 0x000f000fu, (q0 >> 4) & 0x000f000fu, (q1 >> 4) & 0x000f000fu,
-              (q0 >> 8) & 0x000f000fu, (q1 >> 8) & 0x000f000fu, (q0 >> 12) & 0x000f000fu, (q1 >> 12) & 0x000f000fu, dot);
-}
-
-// Pipelined q3s microtile: processes 8 groups of 4 columns via gemm_dot4 (ds_read2_b64 activation loads, matching q4s)
-// with a nounroll loop so peak VGPRs stay <= 64 (4 waves/SIMD, 0 scratch).
-static inline void gemm_dot_q3_block(local const uint* sw, local const int4v* xb4, uint r, gemm_int2 dot[4]) {
-    _Pragma("nounroll") for (uint g = 0; g < 7u; g++) {
-        uint c0 = 4u * g;
-        uint k = (c0 * 13u) >> 6;   // exact c0 / 5 for c0 <= 24
-        uint off = c0 - 5u * k;
-        uint a0 = sw[k * 64 + r], b0 = sw[k * 64 + r + 32];
-        uint a1 = sw[(k + 1u) * 64 + r], b1 = sw[(k + 1u) * 64 + r + 32];
-        uint p0[4], p1[4];
-        _Pragma("unroll") for (uint u = 0; u < 4u; u++) {
-            uint pos = off + u;
-            uint hi = pos >= 5u ? 1u : 0u;
-            uint sh = 3u * (hi ? pos - 5u : pos);
-            p0[u] = ((hi ? a1 : a0) >> sh) & 0x00070007u;
-            p1[u] = ((hi ? b1 : b0) >> sh) & 0x00070007u;
+// q3s microtile: folds the 2 tail elements (bits 15/31 of words 0..2 and 3..5) into the main loop,
+// avoiding 6 redundant weight ds_read2_b32 instructions per K block.
+static inline void gemm_dot_q3_block(local const uint* sw, local const int* xb, uint r, gemm_int2 dot[4]) {
+    _Pragma("nounroll") for (uint g = 0; g < 2u; g++) {
+        uint p0 = 0, p1 = 0;
+        _Pragma("nounroll") for (uint k = 0; k < 3u; k++) {
+            uint i = g * 3u + k;
+            uint q0 = sw[i * 64 + r], q1 = sw[i * 64 + r + 32];
+            p0 = (p0 >> 1) | ((q0 >> 13) & 0x00040004u);
+            p1 = (p1 >> 1) | ((q1 >> 13) & 0x00040004u);
+            _Pragma("unroll") for (uint j = 0; j < 5u; j++)
+                gemm_dot(xb, i * 5u + j, (q0 >> (3u * j)) & 0x00070007u, (q1 >> (3u * j)) & 0x00070007u, dot);
         }
-        gemm_dot4(xb4, g, p0[0], p1[0], p0[1], p1[1], p0[2], p1[2], p0[3], p1[3], dot);
+        gemm_dot(xb, 30u + g, p0, p1, dot);
     }
-    uint a0 = sw[0 * 64 + r], b0 = sw[0 * 64 + r + 32];
-    uint a1 = sw[1 * 64 + r], b1 = sw[1 * 64 + r + 32];
-    uint a2 = sw[2 * 64 + r], b2 = sw[2 * 64 + r + 32];
-    uint t0a = ((a0 >> 15) & 0x00010001u) | ((a1 >> 14) & 0x00020002u) | ((a2 >> 13) & 0x00040004u);
-    uint t0b = ((b0 >> 15) & 0x00010001u) | ((b1 >> 14) & 0x00020002u) | ((b2 >> 13) & 0x00040004u);
-    uint a3 = sw[3 * 64 + r], b3 = sw[3 * 64 + r + 32];
-    uint a4 = sw[4 * 64 + r], b4 = sw[4 * 64 + r + 32];
-    uint a5 = sw[5 * 64 + r], b5 = sw[5 * 64 + r + 32];
-    uint t1a = ((a3 >> 15) & 0x00010001u) | ((a4 >> 14) & 0x00020002u) | ((a5 >> 13) & 0x00040004u);
-    uint t1b = ((b3 >> 15) & 0x00010001u) | ((b4 >> 14) & 0x00020002u) | ((b5 >> 13) & 0x00040004u);
-    gemm_dot4(xb4, 7u, (a5 >> 9) & 0x00070007u, (b5 >> 9) & 0x00070007u, (a5 >> 12) & 0x00070007u,
-              (b5 >> 12) & 0x00070007u, t0a, t0b, t1a, t1b, dot);
 }
 
 typedef struct {
@@ -170,7 +158,7 @@ void swar_gemm16(global const uint* restrict w, global const half2v* restrict sc
                 gemm_dot_q4(xb4, i, q0, q1, dot);
             }
         } else {
-            gemm_dot_q3_block(slab->w, slab->x + token * 8, r, dot);
+            gemm_dot_q3_block(slab->w, (local const int*)slab->x + token * 32, r, dot);
         }
         half2v d0 = slab->sc[r], d1 = slab->sc[r + 32];
         float4v scales = (float4v)((float)d0.x, (float)d1.x, (float)d0.y, (float)d1.y);
@@ -266,7 +254,7 @@ void swar_gemm32(global const uint* restrict w, global const half2v* restrict sc
                 gemm_dot_q4(xb4, i, q0, q1, dot);
             }
         } else {
-            gemm_dot_q3_block(slab->w, slab->x + token * 8, r, dot);
+            gemm_dot_q3_block(slab->w, (local const int*)slab->x + token * 32, r, dot);
         }
         half2v d0 = slab->sc[r], d1 = slab->sc[r + 32];
         float4v scales = (float4v)((float)d0.x, (float)d1.x, (float)d0.y, (float)d1.y);
@@ -376,7 +364,7 @@ void swar_gemm16_r64_q4s(global const uint* restrict w, global const half2v* res
 }
 
 #define SWAR_GEMM16_KERNEL(NAME, BITS, SPLIT)                                                                       \
-    kernel __attribute__((reqd_work_group_size(256, 1, 1))) GEMM_WAVES_4                                            \
+    kernel __attribute__((reqd_work_group_size(256, 1, 1)))                                                          \
     void NAME(global const uint* restrict w, global const half2v* restrict sc, global const int* restrict x8,        \
               global const float* restrict dx, global const int* restrict init, global float* restrict y,            \
               uint cols, uint rows, uint acc, global const uint* gate) {                                            \
@@ -390,7 +378,7 @@ SWAR_GEMM16_KERNEL(swar_gemm16_s2_q4s, 4, 2)
 SWAR_GEMM16_KERNEL(swar_gemm16_s4_q4s, 4, 4)
 
 #define SWAR_GEMM32_KERNEL(NAME, BITS, SPLIT)                                                                       \
-    kernel __attribute__((reqd_work_group_size(256, 1, 1))) GEMM_WAVES_4                                            \
+    kernel __attribute__((reqd_work_group_size(256, 1, 1)))                                                          \
     void NAME(global const uint* restrict w, global const half2v* restrict sc, global const int* restrict x8,        \
               global const float* restrict dx, global const int* restrict init, global float* restrict y,            \
               uint cols, uint rows, uint acc, global const uint* gate) {                                            \
