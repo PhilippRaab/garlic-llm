@@ -32,8 +32,15 @@ TERN_MVS(tmv_t13_n3_w8_r1_s4, 13, 81, 3, 8, 1, 0, 1, 4)
 TERN_MVSX(tmv_t13_n1_w8_r1_x_s4, 13, 81, 1, 8, 1, 0, 1, 4)
 TERN_MVSX(tmv_t13_n2_w8_r1_x_s4, 13, 81, 2, 8, 1, 0, 1, 4)
 TERN_MVSX(tmv_t13_n3_w8_r1_x_s4, 13, 81, 3, 8, 1, 0, 1, 4)
+TERN_MVSX(tmv_t13_n1_w4_r1_x_s4, 13, 81, 1, 4, 1, 0, 1, 4)
+TERN_MVSX(tmv_t13_n2_w4_r1_x_s4, 13, 81, 2, 4, 1, 0, 1, 4)
+TERN_MVSX(tmv_t13_n3_w4_r1_x_s4, 13, 81, 3, 4, 1, 0, 1, 4)
 TERN_MVP(tmv_t13_n1_w8_r1_pg_s4, 81, 1, 8, 1, 0, 4, 1)
 TERN_MVP(tmv_t13_n1_w4_r1_pg_s4, 81, 1, 4, 1, 0, 4, 1)
+TERN_MVP(tmv_t13_n2_w8_r1_pg_s4, 81, 2, 8, 1, 0, 4, 1)
+TERN_MVP(tmv_t13_n2_w4_r1_pg_s4, 81, 2, 4, 1, 0, 4, 1)
+TERN_MVP(tmv_t13_n3_w8_r1_pg_s4, 81, 3, 8, 1, 0, 4, 1)
+TERN_MVP(tmv_t13_n3_w4_r1_pg_s4, 81, 3, 4, 1, 0, 4, 1)
 #ifdef TERN_MVN   // the prompt's batches, more tokens a dispatch (27b-lotes, timed on the PS4: pc/tern_lotes_ps4.txt):
 // 6 tokens with 16 waves where the split is 1-2, 4 tokens with one block a chunk where it is 3-6; the same bits per
 // token as the _x kernels of 2 and 3

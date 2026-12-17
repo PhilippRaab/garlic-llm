@@ -19,8 +19,10 @@ typedef struct {
     uint32_t rsrc1, rsrc2, user_sgprs, kernarg_sgpr;
 } GpuKernel;
 
+#define SWAR_NV 9    // the 1..4-token SWAR variants (engine_swar.inc swar_waves / swar_split)
 #define SWAR8_NV 6   // the 8-token SWAR variants (engine_swar.inc swar8_names)
 #define SWAR16_NV 2  // the 16-token SWAR variants (engine_swar.inc swar16_names)
+#define T27_NV 4     // the 1..3-token 27B fmt 20 decode variants (engine_t27.inc t27_vnames)
 
 typedef struct {
     uint64_t off, size;
@@ -259,7 +261,7 @@ typedef struct {
     // init) for up to PF_ROWS rows, the split-K partial sums, and per matrix shape and number of tokens (1..4, and
     // 8: v8, 16: v16) the fastest kernel variant (swar_tune at start-up; engine_swar.inc)
     int swar;
-    const GpuKernel *k_qx8, *k_sumsplit, *k_swar[4][5], *k_swar3[4][5];   // q4s (fmt 6), q3s (fmt 8)
+    const GpuKernel *k_qx8, *k_sumsplit, *k_swar[4][SWAR_NV], *k_swar3[4][SWAR_NV];   // q4s (fmt 6), q3s (fmt 8)
     // 8 tokens a read (shaders/swar8.h); NULL: not in kernels.bin, or /data/garlic_lotes.txt = 0
     const GpuKernel *k_swar8[SWAR8_NV], *k_swar38[SWAR8_NV];
     const GpuKernel *k_swar16[SWAR16_NV], *k_swar316[SWAR16_NV];
@@ -294,16 +296,19 @@ typedef struct {
     // per 128 columns (q8, qdx, qxs), then tmv for 1..3 tokens a dispatch, in split parts added by tern_sum (yp27);
     // the 81 patterns of 4 trits; the sign vectors as bits
     const GpuKernel *k_hq8, *k_tl4[5][3], *k_tsum;
-    // t13 with 4-bit scales (fmt 20), kernels-27b's faster variants: _x for 1-3 tokens, _pg for one token with 8
-    // waves ([0]) or 4 ([1]); NULL (an older kernels.bin): the base w8_r1 above
-    const GpuKernel *k_tl4x[3], *k_tl4pg[2];
+    // t13 with 4-bit scales (fmt 20), kernels-27b's faster variants: _x for 1-3 tokens (8 waves: k_tl4x, 4 waves:
+    // k_tl4x4), _pg for 1-3 tokens (n=1: k_tl4pg, n=2,3: k_tl4pg2); NULL (older kernels.bin): fallback
+    const GpuKernel *k_tl4x[3], *k_tl4x4[3], *k_tl4pg[2], *k_tl4pg2[2][2];
     // the prompt's batches in fmt 20 (27b-lotes): 6 tokens a dispatch with 16 waves ([0], split 1-2) and 4 with one
     // block a chunk ([1], split 3-6); NULL (an older kernels.bin, or /data/garlic_lotes.txt = 0: tl4m_off): 3 at a time
     const GpuKernel* k_tl4m[2];
     const GpuKernel* k_tl4m8[2];  // Neo: 8 tokens with one or two rows per lane
     int tl4m_off;
     uint32_t tl4_waves, tl4_rpl, sign_bits_off[4];
-    uint64_t q8, qdx, qxs, tl4_pat, had_bits, yp27;
+    uint64_t q8, qdx, qxs, tl4_pat, had_bits, yp27, yp27_bytes;
+    // per unique fmt 20 (rows, cols) shape (plus lm_head's 65536 draft rows) and decode n = 1..3: tuned (variant, split)
+    struct { uint32_t rows, cols; uint8_t v[3], split[3]; } t27_tab[24];
+    int t27_n;
     // float activations instead of int8 in some products (/data/garlic_act.txt; to find what the long context loses):
     // had_f32 rotates the input into xr and tmv_<code>_n<tokens>_<variant>_f[_s8 | _s4] reads it. act_f32: 1 the
     // full-attention layers' wqkv, 2 the Gated DeltaNet layers' w_in, 4 every product; tf32[i]: tensor i takes it

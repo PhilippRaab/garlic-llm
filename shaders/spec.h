@@ -116,7 +116,9 @@ void quant_x8(global const float* restrict x, global int* restrict x8, global fl
     SWAR_MVS(swar_mv##N##_w8, N, 8, 1)                \
     SWAR_MVS(swar_mv##N##_w16, N, 16, 1)              \
     SWAR_MVS(swar_mv##N##_w8_s2, N, 8, 2)             \
-    SWAR_MVS(swar_mv##N##_w8_s4, N, 8, 4)
+    SWAR_MVS(swar_mv##N##_w8_s4, N, 8, 4)             \
+    SWAR_MVS(swar_mv##N##_w4_s2, N, 4, 2)             \
+    SWAR_MVS(swar_mv##N##_w4_s4, N, 4, 4)
 SWAR_SET(1)
 SWAR_SET(2)
 SWAR_SET(3)
@@ -196,11 +198,98 @@ typedef uint uint2v __attribute__((ext_vector_type(2)));
         }                                                                                                         \
     }
 
+// Live-range-tightened q3s variant: unpacks 8 columns at a time and applies them across all N tokens (keeping
+// coalesced s_load_dwordx8 activation loads while cutting VGPR/SGPR pressure from 48/104 to <=40/64 for 6+ waves/SIMD).
+#define SWAR3_MVS_C8(NAME, N, WAVES, SPLIT, MINW)                                                                 \
+    kernel __attribute__((reqd_work_group_size(64 * (WAVES), 1, 1), amdgpu_waves_per_eu(MINW, 10)))               \
+    void NAME(global const uint* restrict w, global const half2v* restrict sc, global const int* restrict x8,     \
+              global const float* restrict dx, global const int* restrict init, global float* restrict y,         \
+              uint cols, uint rows, uint acc, global const uint* gate) {                                          \
+        local float part[(WAVES) * 2 * (N) * 64];                                                                 \
+        if (gate && *gate) return;                                                                                \
+        uint l = LID & 63, nb = cols / 32;                                                                        \
+        uint wv = __builtin_amdgcn_readfirstlane(LID >> 6);                                                       \
+        uint tile = GID / (SPLIT), sp_ = GID % (SPLIT);                                                          \
+        global const uint* wt = w + (ulong)tile * nb * 384;                                                       \
+        global const half2v* sp = sc + (ulong)tile * nb * 64 + l;                                                  \
+        float accA[N], accB[N];                                                                                   \
+        _Pragma("unroll") for (uint t = 0; t < (N); t++) accA[t] = accB[t] = 0.0f;                               \
+        for (uint b = sp_ * (WAVES) + wv; b < nb; b += (WAVES) * (SPLIT)) {                                       \
+            global const uint* wb = wt + (ulong)b * 384;                                                          \
+            uint4v q0 = ((global const uint4v*)wb)[l];                                                            \
+            uint2v q1 = ((global const uint2v*)(wb + 256))[l];                                                    \
+            half2v s2 = sp[(ulong)b * 64];                                                                        \
+            float dA = (float)s2.x, dB = (float)s2.y;                                                             \
+            uint ws[6] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y};                                                    \
+            int a[N];                                                                                             \
+            _Pragma("unroll") for (uint t = 0; t < (N); t++) a[t] = init[t * nb + b] >> 1;                        \
+            _Pragma("unroll") for (uint grp = 0; grp < 4; grp++) {                                                \
+                int p[8];                                                                                         \
+                _Pragma("unroll") for (uint u = 0; u < 8; u++) {                                                  \
+                    uint j = grp * 8 + u;                                                                         \
+                    if (j < 30) p[u] = (int)((ws[j / 5] >> (3 * (j % 5))) & 0x00070007u);                         \
+                    else if (j == 30)                                                                             \
+                        p[u] = (int)(((ws[0] >> 15) & 0x00010001u) | ((ws[1] >> 14) & 0x00020002u) |              \
+                                     ((ws[2] >> 13) & 0x00040004u));                                              \
+                    else                                                                                          \
+                        p[u] = (int)(((ws[3] >> 15) & 0x00010001u) | ((ws[4] >> 14) & 0x00020002u) |              \
+                                     ((ws[5] >> 13) & 0x00040004u));                                              \
+                }                                                                                                 \
+                _Pragma("unroll") for (uint t = 0; t < (N); t++) {                                                \
+                    global const int4v* xb = (global const int4v*)(x8 + (ulong)t * cols + b * 32 + grp * 8);      \
+                    int4v v0 = xb[0], v1 = xb[1];                                                                 \
+                    SWAR_MAD(a[t], p[0], v0.x);                                                                   \
+                    SWAR_MAD(a[t], p[1], v0.y);                                                                   \
+                    SWAR_MAD(a[t], p[2], v0.z);                                                                   \
+                    SWAR_MAD(a[t], p[3], v0.w);                                                                   \
+                    SWAR_MAD(a[t], p[4], v1.x);                                                                   \
+                    SWAR_MAD(a[t], p[5], v1.y);                                                                   \
+                    SWAR_MAD(a[t], p[6], v1.z);                                                                   \
+                    SWAR_MAD(a[t], p[7], v1.w);                                                                   \
+                }                                                                                                 \
+            }                                                                                                     \
+            _Pragma("unroll") for (uint t = 0; t < (N); t++) {                                                    \
+                int lo = (a[t] << 16) >> 16;                                                                      \
+                int hi = a[t] - lo;                                                                               \
+                float d = dx[t * nb + b];                                                                         \
+                accA[t] += (float)lo * (dA * d);                                                                  \
+                accB[t] += (float)hi * (dB * d);                                                                  \
+            }                                                                                                     \
+        }                                                                                                         \
+        _Pragma("unroll") for (uint t = 0; t < (N); t++) {                                                        \
+            part[(wv * 2 * (N) + 2 * t) * 64 + l] = accA[t];                                                      \
+            part[(wv * 2 * (N) + 2 * t + 1) * 64 + l] = accB[t];                                                  \
+        }                                                                                                         \
+        BARRIER();                                                                                                \
+        if (wv == 0) {                                                                                            \
+            _Pragma("unroll") for (uint t = 0; t < (N); t++) {                                                    \
+                float ra = 0.0f, rb = 0.0f;                                                                       \
+                for (uint k = 0; k < (WAVES); k++) {                                                              \
+                    ra += part[(k * 2 * (N) + 2 * t) * 64 + l];                                                   \
+                    rb += part[(k * 2 * (N) + 2 * t + 1) * 64 + l];                                               \
+                }                                                                                                 \
+                rb *= (1.0f / 65536.0f);                                                                          \
+                global float* yt = y + ((ulong)sp_ * (N) + t) * rows + tile * 128 + l;                           \
+                if ((SPLIT) == 1 && acc) {                                                                        \
+                    yt[0] += ra;                                                                                  \
+                    yt[64] += rb;                                                                                 \
+                } else {                                                                                          \
+                    yt[0] = ra;                                                                                   \
+                    yt[64] = rb;                                                                                  \
+                }                                                                                                 \
+            }                                                                                                     \
+        }                                                                                                         \
+    }
+
 #define SWAR3_SET(N)                                  \
     SWAR3_MVS(swar3_mv##N##_w4, N, 4, 1)              \
     SWAR3_MVS(swar3_mv##N##_w8, N, 8, 1)              \
     SWAR3_MVS(swar3_mv##N##_w8_s2, N, 8, 2)           \
-    SWAR3_MVS(swar3_mv##N##_w8_s4, N, 8, 4)
+    SWAR3_MVS(swar3_mv##N##_w8_s4, N, 8, 4)           \
+    SWAR3_MVS_C8(swar3_mv##N##_w4_s2, N, 4, 2, 6)     \
+    SWAR3_MVS_C8(swar3_mv##N##_w4_s4, N, 4, 4, 6)     \
+    SWAR3_MVS_C8(swar3_mv##N##_w4_o6, N, 4, 1, 6)     \
+    SWAR3_MVS_C8(swar3_mv##N##_w8_o6, N, 8, 1, 6)
 SWAR3_SET(1)
 SWAR3_SET(2)
 SWAR3_SET(3)

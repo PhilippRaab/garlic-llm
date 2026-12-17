@@ -7,7 +7,8 @@
 // swar_tune found fastest for this shape and count (split-K ones add their parts with sum_split).
 // A batch can also use swar_gemm.h's 2D tiles; it has its own K reduction order.
 // gate (0 = none): a GPU word; when it is not 0 the kernels do nothing (the draft chain after it stopped).
-static const uint32_t swar_waves[5] = {4, 8, 16, 8, 8}, swar_split[5] = {1, 1, 1, 2, 4};
+static const uint32_t swar_waves[SWAR_NV] = {4, 8, 16, 8, 8, 4, 4, 4, 8};
+static const uint32_t swar_split[SWAR_NV] = {1, 1, 1, 2, 4, 2, 4, 1, 1};
 
 // The 8-token variants (shaders/swar8.h): q4s has the first four, q3s w8, w4_r2 and w4 (NULL in k_swar8 / k_swar38
 // where there is none). _r<R>: the waves' sums gathered R tokens at a time; _o5: at least 5 waves a SIMD.
@@ -98,6 +99,7 @@ static void swar_chunk(Engine* e, const Tensor* t, uint64_t w, int v, uint32_t c
     const GpuKernel* k = c == 16 ? (t->fmt == 8 ? e->k_swar316 : e->k_swar16)[v]
                        : c == 8 ? (t->fmt == 8 ? e->k_swar38 : e->k_swar8)[v]
                                 : (t->fmt == 8 ? e->k_swar3 : e->k_swar)[c - 1][v];
+    if (!k && c <= 4) v = 1, S = 1, k = (t->fmt == 8 ? e->k_swar3 : e->k_swar)[c - 1][1];
     uint32_t waves = c == 16 ? swar16_waves[v] : c == 8 ? swar8_waves[v] : swar_waves[v];
     uint64_t y = Y + (uint64_t)t0 * t->rows * 4;
     // Split-K chunks write their parts to the one scratch yp and sum_split reads them, so they keep their barriers

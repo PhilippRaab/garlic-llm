@@ -98,13 +98,13 @@ static const char* const NEW16[] = {"swar_mv16_w4_r4", "swar_mv16_w8_r4", "swar3
 #define GATE 0x600000000ull
 
 static int setup(int on) {
-    static const char* var[5] = {"w4", "w8", "w16", "w8_s2", "w8_s4"};
+    static const char* var[SWAR_NV] = {"w4", "w8", "w16", "w8_s2", "w8_s4", "w4_s2", "w4_s4", "w4_o6", "w8_o6"};
     memset(&E, 0, sizeof(E));
     for (int n = 0; n < 4; n++)
-        for (int v = 0; v < 5; v++) {
+        for (int v = 0; v < SWAR_NV; v++) {
             char nm[32];
             snprintf(nm, sizeof(nm), "swar_mv%d_%s", n + 1, var[v]);
-            E.k_swar[n][v] = named(nm);
+            E.k_swar[n][v] = v < 7 ? named(nm) : NULL;
             snprintf(nm, sizeof(nm), "swar3_mv%d_%s", n + 1, var[v]);
             E.k_swar3[n][v] = v == 2 ? NULL : named(nm);
         }
@@ -339,6 +339,39 @@ int main(int argc, char** argv) {
     CHECK(ndisp == 4 && is_mv(0, "swar_mv8_w8_r4", DOWN, 0, Y0, 32, 512, 0, 0));
     setup(0);
     CHECK(!E.k_swar_gemm && !E.k_swar3_gemm);
+
+    // 9B decode variants: q4s w4_s2 / w4_s4 (4 waves, split 2/4), q3s w4_o6 / w8_o6, and fallback on missing kernel / tall rows
+    setup(1);
+    E.swar_tab[0].v[3] = 5;   // DOWN (4096x12288) n=4 -> w4_s2
+    swar_mm(&E, DOWN, 0x900000000ull, Y0, 4, 0, 0);
+    CHECK(ndisp == 3 && is_mv(1, "swar_mv4_w4_s2", DOWN, 0, YP, 64, 256, 0, 0) && is_sum(2, Y0, 4 * 4096, 2, 0, 0));
+
+    setup(1);
+    E.swar_tab[0].v[2] = 6;   // DOWN (4096x12288) n=3 -> w4_s4
+    swar_mm(&E, DOWN, 0x900000000ull, Y0, 3, 1, GATE);
+    CHECK(ndisp == 3 && is_mv(1, "swar_mv3_w4_s4", DOWN, 0, YP, 128, 256, 1, GATE) &&
+          is_sum(2, Y0, 3 * 4096, 4, 1, GATE));
+
+    setup(1);
+    E.swar_tab[3].v[3] = 5;   // TALL (24576 > yp_rows): w4_s2 must fall back to plain w8
+    swar_mm(&E, TALL, 0x900000000ull, Y0, 4, 0, 0);
+    CHECK(ndisp == 2 && is_mv(1, "swar_mv4_w8", TALL, 0, Y0, 192, 512, 0, 0));
+
+    setup(1);
+    E.swar_tab[1].v[3] = 7;   // GATEUP q3s (24576x4096) n=4 -> w4_o6
+    swar_mm(&E, GATEUP, 0x900000000ull, Y0, 4, 0, 0);
+    CHECK(ndisp == 2 && is_mv(1, "swar3_mv4_w4_o6", GATEUP, 0, Y0, 192, 256, 0, 0));
+
+    setup(1);
+    E.swar_tab[1].v[3] = 8;   // GATEUP q3s (24576x4096) n=4 -> w8_o6
+    swar_mm(&E, GATEUP, 0x900000000ull, Y0, 4, 0, 0);
+    CHECK(ndisp == 2 && is_mv(1, "swar3_mv4_w8_o6", GATEUP, 0, Y0, 192, 512, 0, 0));
+
+    setup(1);
+    E.swar_tab[1].v[3] = 7;
+    E.k_swar3[3][7] = NULL;   // older kernels.bin without w4_o6: falls back to w8
+    swar_mm(&E, GATEUP, 0x900000000ull, Y0, 4, 0, 0);
+    CHECK(ndisp == 2 && is_mv(1, "swar3_mv4_w8", GATEUP, 0, Y0, 192, 512, 0, 0));
 
     // an older kernels.bin (no swar_mv8_*): the same
     nhave = 0;
