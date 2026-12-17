@@ -33,6 +33,7 @@
 // Socket constants that the SDK's headers do not name (the BSD values the console's libSceNet uses)
 #define API_SOL_SOCKET 0xffff
 #define API_SO_REUSEADDR 0x0004
+#define API_SO_KEEPALIVE 0x0008
 #define API_SO_NOSIGPIPE 0x0800
 #define API_SO_RCVTIMEO 0x1006
 #define API_SO_SNDTIMEO 0x1005
@@ -278,6 +279,25 @@ static int authorized(const HttpRequest* r) {
     return ok;
 }
 
+static OrbisNetId api_listen(void);
+static void find_address(void);
+
+// Sony's libSceNet takes SO_RCVTIMEO/SO_SNDTIMEO as a 4-byte int in microseconds; fall back to BSD timeval if needed.
+static void set_timeout(int fd, int opt, int sec) {
+    int usec = sec * 1000000;
+    int r = sceNetSetsockopt(fd, API_SOL_SOCKET, opt, &usec, sizeof(usec));
+    if (r == 0) return;
+    struct {
+        long sec, usec;
+    } tmo = {sec, 0};
+    int r2 = sceNetSetsockopt(fd, API_SOL_SOCKET, opt, &tmo, sizeof(tmo));
+    static int logged;
+    if (r2 < 0 && !logged) {
+        logged = 1;
+        say("api: setsockopt 0x%x failed (int: 0x%08X, tv: 0x%08X)", opt, (unsigned)r, (unsigned)r2);
+    }
+}
+
 // Reads one request. Returns 1 when it is whole (its body points into *buf_out, to free once the reply is written),
 // 0 if the client stopped sending before its end, -1 if it is malformed, or -2 if its body is over API_MAX_BODY.
 // *len_out: the bytes read.
@@ -299,12 +319,7 @@ static int read_request(int fd, char** buf_out, size_t* len_out, HttpRequest* re
         }
         int n = sceNetRecv(fd, buf + len, cap - len, 0);
         if (n <= 0) break;
-        if (!len) {   // (1.21) it sends: the rest of the request may take its time (see handle)
-            struct {
-                long sec, usec;
-            } tmo = {20, 0};
-            sceNetSetsockopt(fd, API_SOL_SOCKET, API_SO_RCVTIMEO, &tmo, sizeof(tmo));
-        }
+        if (!len) set_timeout(fd, API_SO_RCVTIMEO, 20);   // (1.21) it sends: the rest of the request may take its time (see handle)
         len += (size_t)n;
         r = api_http_parse(buf, len, req);
         if (r != 0) break;
@@ -388,15 +403,13 @@ static int serve_chat(int fd, HttpRequest* req) {
 
 // Answers one connection. Returns 1 if fd went to the main loop with a chat job, 0 if the caller closes it.
 static int handle(int fd) {
-    struct {
-        long sec, usec;
-    } tmo = {20, 0}, first = {3, 0};
     // (1.21) A browser opens spare connections that send nothing; one thread answers the connections in turn, so
     // such a connection is given up after 3 s without a byte (read_request then allows 20 s for the rest)
-    sceNetSetsockopt(fd, API_SOL_SOCKET, API_SO_RCVTIMEO, &first, sizeof(first));
-    sceNetSetsockopt(fd, API_SOL_SOCKET, API_SO_SNDTIMEO, &tmo, sizeof(tmo));
+    set_timeout(fd, API_SO_RCVTIMEO, 3);
+    set_timeout(fd, API_SO_SNDTIMEO, 20);
     int one = 1;   // (accepted sockets inherit it from the listening one; set again in case they do not)
     sceNetSetsockopt(fd, API_SOL_SOCKET, API_SO_NOSIGPIPE, &one, sizeof(one));
+    sceNetSetsockopt(fd, API_SOL_SOCKET, API_SO_KEEPALIVE, &one, sizeof(one));
     char* buf = NULL;
     size_t len = 0;
     HttpRequest req;
@@ -498,13 +511,32 @@ static void close_if_off(void) {
 
 static void* api_main(void* arg) {
     (void)arg;
+    int reopen_backoff = 0;
     for (;;) {
         scePthreadMutexLock(&api_mu);
         OrbisNetId l = on ? listen_fd : -1;
         accepting = l >= 0;
         scePthreadMutexUnlock(&api_mu);
-        if (l < 0) {   // the API is off: nothing to wait for
-            sceKernelUsleep(100000);
+        if (l < 0) {   // the API is off, or recovering a dead listener after a link/suspend bounce
+            if (on) {
+                sceKernelUsleep(reopen_backoff < 4 ? 500000 : 2000000);
+                if (reopen_backoff < 4) reopen_backoff++;
+                OrbisNetId ns = api_listen();
+                if (ns >= 0) {
+                    scePthreadMutexLock(&api_mu);
+                    if (on && listen_fd < 0) listen_fd = ns, ns = -1;
+                    scePthreadMutexUnlock(&api_mu);
+                    if (ns >= 0) sceNetSocketClose(ns);
+                    else {
+                        find_address();
+                        reopen_backoff = 0;
+                        say("api: listener reopened on %s", address);
+                    }
+                }
+            } else {
+                reopen_backoff = 0;
+                sceKernelUsleep(100000);
+            }
             continue;
         }
         ApiSockaddrIn peer;
@@ -513,9 +545,24 @@ static void* api_main(void* arg) {
         accepting = 0;
         // (a connection that came in after the API was turned off gets no answer; one with a chat job now belongs
         // to the main loop, which closes it in api_done)
-        if (fd >= 0 && !(on && handle(fd))) sceNetSocketClose(fd);
+        if (fd >= 0) {
+            reopen_backoff = 0;
+            if (!(on && handle(fd))) sceNetSocketClose(fd);
+        }
         close_if_off();
-        if (fd < 0) sceKernelUsleep(100000);   // (an error, or api_enable ended the wait to turn the API off)
+        if (fd < 0) {
+            if (on) {   // listener failed while API is on (e.g. Rest Mode resume or link drop): close and reopen
+                say("api: accept failed (0x%08X); reopening listener", (unsigned)fd);
+                scePthreadMutexLock(&api_mu);
+                if (on && listen_fd == l) {
+                    sceNetSocketClose(listen_fd);
+                    listen_fd = -1;
+                }
+                scePthreadMutexUnlock(&api_mu);
+            } else {
+                sceKernelUsleep(100000);
+            }
+        }
     }
     return NULL;
 }
