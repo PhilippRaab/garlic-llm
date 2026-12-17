@@ -16,7 +16,7 @@
 //      those of one token: shaders/tern.h, and the Gated DeltaNet's own step).
 //      The token's row stores the Gated DeltaNet state; the drafts' rows run from it without storing, each from the
 //      state rounded to int8 as a token alone would have left it (delta_rows_q8_v, conv_silu_rows_v).
-//   D  the commit of the drafts kept (conv_commit_n, delta_rows_q8_v over their rows, stored), the head over the new
+//   D  the commit of the drafts kept (batched across Gated DeltaNet layers when available), the head over the new
 //      pairs (the last one with the token just drawn), and the draft of the token after it: lm_head's first nd rows
 //      of the head's output, drawn with the seed and noise its row will have. A second draft is one more small
 //      submission (the first draft's embedding row comes from the CPU: the 27B's embedding is on the disk).
@@ -48,12 +48,13 @@ typedef struct {
     uint64_t lo, hi;             // its memory in the engine's block (offsets): buffers, cache and weights
     int lent;                    // that memory is the dictation's for now (spec27_suspend), or was and the head is not
                                  //   on again yet (spec27_resume)
-    uint64_t Hc, E, hx, O, L, raw, xs;
+    uint64_t Hc, E, hx, O, L, raw, xs, tab;
     uint32_t ld_l;               // L's row pitch (lm_head's rows)
     uint32_t nl, ld, rows;       // Gated DeltaNet layers, floats of a row of their input, rows of Hc / hx / O
     uint32_t d[S27_KMAX];        // drafts, as lm_head rows
     int n_d;
     const GpuKernel *k_deltav, *k_convv, *k_convc;
+    const GpuKernel *k_commit_all;
     int neo;
     float t_pass[S27_ROWS], t_draft, t_chain;  // wall-clock ms
     float a1, a2;                // drafts kept so far: the first, and the second after the first (running means)
@@ -150,6 +151,7 @@ static void spec27_setup(Engine* e) {
     s->k_deltav = kernel_opt(e, "delta_rows_q8_v");
     s->k_convv = kernel_opt(e, "conv_silu_rows_v");
     s->k_convc = kernel_opt(e, "conv_commit_n");
+    if (e->dk == 128 && e->dv == 128) s->k_commit_all = kernel_opt(e, "recurrent_commit_q8_all");
     e->error[0] = 0;
     if (e->mtp_recs != M27_N) why = "its records are not the ones this engine reads";
     else if (!s->k_deltav || !s->k_convv || !s->k_convc) why = "kernels.bin has no kernels for it";
@@ -194,6 +196,9 @@ static void spec27_setup(Engine* e) {
         memset(s, 0, sizeof(*s));
         return;
     }
+    uint64_t tab_bytes = (uint64_t)nl * 4 * sizeof(uint64_t);
+    if (s->k_commit_all && e->mem_size - ((e->next + 255) & ~255ull) >= (1u << 20) + tab_bytes)
+        s->tab = gpu_alloc(e, tab_bytes);
     e->mtp_use = 1;   // (engine_read_weights reads its records with the model's)
     s->lo = (next0 + 255) & ~255ull, s->hi = e->next;
     memset((void*)(uintptr_t)s->Hc, 0, (size_t)H * 4);
@@ -375,15 +380,24 @@ static void spec27_rows(Engine* e, uint32_t n, uint32_t pos0, float inv_temp, ui
                 dispatch(e, s->k_convv, args(e, "pppuuup", x1, W(e, b + 3), kc, cn, ld, K, raw), (cn + 255) / 256, 256);
                 dispatch(e, e->k_copy, args(e, "ppu", x1, xs, K * ld), (K * ld + 255) / 256, 256);
             }
-            dispatch(e, e->k_deltar_q8,
-                     args(e, "ppppppuufuu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->pf_h, e->n_kh, e->n_vh,
-                          eps, ld, 1u),
-                     e->n_vh, 256);
-            if (K)
-                dispatch(e, s->k_deltav,
-                         args(e, "ppppppuufuuu", x1, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6),
-                              e->pf_h + (uint64_t)vd * 4, e->n_kh, e->n_vh, eps, ld, K, 0u),
+            if (e->k_delta_decode_q8) {
+                dispatch(e, e->k_delta_decode_q8,
+                         args(e, "pppppuuuu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, e->pf_h, e->n_kh, e->n_vh, ld, n),
+                         4 * e->n_vh, 128);
+                dispatch(e, e->k_deltar_norm,
+                         args(e, "pppuufu", e->pf_a, W(e, b + 6), e->pf_h, e->n_kh, e->n_vh, eps, ld),
+                         n * e->n_vh, 128);
+            } else {
+                dispatch(e, e->k_deltar_q8,
+                         args(e, "ppppppuufuu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->pf_h,
+                              e->n_kh, e->n_vh, eps, ld, 1u),
                          e->n_vh, 256);
+                if (K)
+                    dispatch(e, s->k_deltav,
+                             args(e, "ppppppuufuuu", x1, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6),
+                                  e->pf_h + (uint64_t)vd * 4, e->n_kh, e->n_vh, eps, ld, K, 0u),
+                             e->n_vh, 256);
+            }
             mmr(e, b + 7, e->pf_h, e->pf_x, n, 1);
             li++;
         } else {
@@ -418,11 +432,26 @@ static void spec27_rows(Engine* e, uint32_t n, uint32_t pos0, float inv_temp, ui
 static void spec27_commit(Engine* e, uint32_t j) {
     Spec27* s = &g27;
     uint32_t cn = (uint32_t)e->conv_n, vd = e->n_vh * e->dv, li = 0;
+    uint32_t gpl = (cn + 255) / 256;
+    if (s->tab) {
+        uint64_t* tab = (uint64_t*)(uintptr_t)s->tab;
+        for (uint32_t i = 0; i < e->n_layers; i++) {
+            if (e->full_mask >> i & 1) continue;
+            uint32_t b = e->layer_base[i];
+            tab[4 * li] = e->kc[i], tab[4 * li + 1] = e->vc[i];
+            tab[4 * li + 2] = W(e, b + 4), tab[4 * li + 3] = W(e, b + 5);
+            li++;
+        }
+        dispatch(e, s->k_commit_all,
+                 args(e, "pppuuuuuu", s->tab, s->raw, s->xs, cn, e->n_kh, e->n_vh, s->ld, (uint32_t)S27_KMAX, j),
+                 li * 4 * e->n_vh, 128);
+        return;
+    }
     for (uint32_t i = 0; i < e->n_layers; i++) {
         if (e->full_mask >> i & 1) continue;
         uint32_t b = e->layer_base[i];
         uint64_t raw = s->raw + (uint64_t)li * S27_KMAX * cn * 4, xs = s->xs + (uint64_t)li * S27_KMAX * s->ld * 4;
-        dispatch(e, s->k_convc, args(e, "ppuu", e->kc[i], raw, cn, j), (cn + 255) / 256, 256);
+        dispatch(e, s->k_convc, args(e, "ppuu", e->kc[i], raw, cn, j), gpl, 256);
         dispatch(e, s->k_deltav,
                  args(e, "ppppppuufuuu", xs, W(e, b + 4), W(e, b + 5), e->vc[i], W(e, b + 6), e->pf_h + (uint64_t)vd * 4,
                       e->n_kh, e->n_vh, (double)e->eps, s->ld, j, 1u),

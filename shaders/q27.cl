@@ -478,6 +478,130 @@ void delta_rows_q8_v(global const float* x, global const float* A, global const 
     }
 }
 
+#define S8_DECODE_COLS 32
+#define S8_DECODE_THREADS DK
+#define S8_DECODE_SHARDS (DV / S8_DECODE_COLS)
+#define S8_DECODE_LOCAL \
+    local float qs[DK], ks[DK], red[2 * DK], tile[32 * 33]
+
+static inline __attribute__((always_inline))
+void delta_q8_decode(global const float* x, global const float* A, global const float* dt_bias, global char* S_all,
+                     global float* out, uint n_kh, uint n_vh, uint ldx, uint rows, uint keep, uint grp,
+                     local float* qs, local float* ks, local float* red, local float* tile, int emit) {
+    uint h = grp / S8_DECODE_SHARDS, t = LID, kh = h / (n_vh / n_kh);
+    uint kd = n_kh * DK, vd = n_vh * DV;
+    uint col0 = (grp % S8_DECODE_SHARDS) * S8_DECODE_COLS, col = t % S8_DECODE_COLS, vi = col0 + col;
+    uint k0 = (t / S8_DECODE_COLS) * 32, col_group = col0 / 32;
+    global char* S8 = S_all + (ulong)h * S8_HEAD;
+    global const float* SC = (global const float*)(S8 + DK * DV);
+    float st[32];
+#pragma unroll
+    for (uint i = 0; i < 32; i++) st[i] = (float)S8[(k0 + i) * DV + vi] * SC[(k0 + i) * (DV / 32) + col_group];
+    float Ah = A[h], dth = dt_bias[h];
+    for (uint r = 0; r < rows; r++) {
+        global const float* xr = x + (ulong)r * ldx;
+        float q = emit ? xr[kh * DK + t] : 0.0f, k = xr[kd + kh * DK + t];
+        if (emit) red[t] = q * q;
+        red[t + DK] = k * k;
+        delta_reduce_ready(emit ? red : red + DK, t, emit ? 2 * DK : DK, S8_DECODE_THREADS);
+        if (emit) qs[t] = q * rsq(delta_sum128(red, t) + 1e-6f) * 0.08838834764831845f;
+        ks[t] = k * rsq(delta_sum128(red + DK, t) + 1e-6f);
+        BARRIER();
+
+        float b = xr[2 * kd + 2 * vd + h], a = xr[2 * kd + 2 * vd + n_vh + h];
+        float beta = 1.0f / (1.0f + exp_(-b));
+        float sp = a + dth;
+        sp = sp > 20.0f ? sp : __builtin_log2f(1.0f + exp_(sp)) * 0.69314718f;
+        float decay = exp_(Ah * sp);
+#pragma unroll
+        for (uint i = 0; i < 32; i++) st[i] *= decay;
+
+        // Hand off each 64-key dot halfway through, preserving delta_rows_q8_v's accumulation order.
+        int second = (t & 32) != 0;
+        if (!second) {
+            float s = 0.0f;
+#pragma unroll
+            for (uint i = 0; i < 32; i++) s += st[i] * ks[k0 + i];
+            red[t] = s;
+        }
+        BARRIER();
+        if (second) {
+            float s = red[t - 32];
+#pragma unroll
+            for (uint i = 0; i < 32; i++) s += st[i] * ks[k0 + i];
+            red[t] = s;
+        }
+        BARRIER();
+        float delta = (xr[2 * kd + h * DV + vi] - (red[col + 32] + red[col + 96])) * beta;
+        BARRIER();
+#pragma unroll
+        for (uint i = 0; i < 32; i++) st[i] += ks[k0 + i] * delta;
+
+        if (emit) {
+            if (!second) {
+                float s = 0.0f;
+#pragma unroll
+                for (uint i = 0; i < 32; i++) s += st[i] * qs[k0 + i];
+                red[t] = s;
+            }
+            BARRIER();
+            if (second) {
+                float s = red[t - 32];
+#pragma unroll
+                for (uint i = 0; i < 32; i++) s += st[i] * qs[k0 + i];
+                red[t] = s;
+            }
+            BARRIER();
+            if (t < 32) out[(ulong)r * vd + h * DV + vi] = red[col + 32] + red[col + 96];
+            BARRIER();
+        }
+
+        int store = r + 1 == keep, round = r + 1 < rows;
+        if (store || round) {
+            for (uint p = 0; p < DK; p += 32) {
+                if (k0 == p) {
+#pragma unroll
+                    for (uint i = 0; i < 32; i++) tile[i * 33 + col] = st[i];
+                }
+                BARRIER();
+                if (t < 32) {
+                    local float* vals = tile + t * 33;
+                    float m = 0.0f;
+                    for (uint i = 0; i < 32; i++) m = __builtin_fmaxf(m, __builtin_fabsf(vals[i]));
+                    float inv = s8_inv(m), scale = m * (1.0f / 127.0f);
+                    global uint* dst = (global uint*)(S8 + (p + t) * DV + col0);
+                    for (uint w = 0; w < 8; w++) {
+                        uint word = 0;
+                        for (uint j = 0; j < 4; j++) {
+                            uint i = w * 4 + j;
+                            int code = (int)__builtin_fminf(__builtin_fmaxf(__builtin_rintf(vals[i] * inv), -127.0f), 127.0f);
+                            word |= ((uint)code & 255u) << (8 * j);
+                            if (round) vals[i] = (float)code * scale;
+                        }
+                        if (store) dst[w] = word;
+                    }
+                    if (store) ((global float*)(S8 + DK * DV))[(p + t) * (DV / 32) + col_group] = scale;
+                }
+                BARRIER();
+                if (round && k0 == p) {
+#pragma unroll
+                    for (uint i = 0; i < 32; i++) st[i] = tile[i * 33 + col];
+                }
+                BARRIER();
+            }
+        }
+    }
+}
+
+// One group per 32 output columns; delta_rows_norm finishes each whole head.
+// A verify pass stores only its first row but rounds the carried state between all rows.
+kernel __attribute__((reqd_work_group_size(S8_DECODE_THREADS, 1, 1)))
+void delta_rows_q8_decode(global const float* x, global const float* A, global const float* dt_bias, global char* S_all,
+                         global float* out, uint n_kh, uint n_vh, uint ldx, uint rows) {
+    S8_DECODE_LOCAL;
+    delta_q8_decode(x, A, dt_bias, S_all, out, n_kh, n_vh, ldx, rows, 1, GID, qs, ks, red, tile, 1);
+}
+
 // conv_silu_rows (prefill.h) without storing the state; raw [rows][n] keeps each row's input for conv_commit_n
 kernel __attribute__((reqd_work_group_size(256, 1, 1)))
 void conv_silu_rows_v(global float* x, global const float* w, global const float* state, uint n, uint ldx, uint rows,
@@ -500,10 +624,7 @@ void conv_silu_rows_v(global float* x, global const float* w, global const float
     }
 }
 
-// The conv state moved forward by the first `count` rows of raw (conv_silu_rows_v's)
-kernel __attribute__((reqd_work_group_size(256, 1, 1)))
-void conv_commit_n(global float* state, global const float* raw, uint n, uint count) {
-    uint c = GID * 256 + LID;
+static inline void conv_commit_channel(global float* state, global const float* raw, uint n, uint count, uint c) {
     if (c >= n) return;
     global float* s = state + 3 * (ulong)c;
     float s0 = s[0], s1 = s[1], s2 = s[2];
@@ -515,6 +636,27 @@ void conv_commit_n(global float* state, global const float* raw, uint n, uint co
     s[0] = s0;
     s[1] = s1;
     s[2] = s2;
+}
+
+// The conv state moved forward by the first `count` rows of raw (conv_silu_rows_v's)
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void conv_commit_n(global float* state, global const float* raw, uint n, uint count) {
+    conv_commit_channel(state, raw, n, count, GID * 256 + LID);
+}
+
+// Each layer's groups also advance disjoint conv channels; neither state update reads the other.
+// tab: (conv state, delta state, A, dt_bias) per recurrent layer.
+kernel __attribute__((reqd_work_group_size(S8_DECODE_THREADS, 1, 1)))
+void recurrent_commit_q8_all(global const ulong* tab, global const float* raw, global const float* xs, uint cn,
+                             uint n_kh, uint n_vh, uint ldx, uint capacity, uint count) {
+    S8_DECODE_LOCAL;
+    uint groups = n_vh * S8_DECODE_SHARDS, li = GID / groups, grp = GID % groups;
+    tab += 4 * li;
+    delta_q8_decode(xs + (ulong)li * capacity * ldx, (global const float*)tab[2], (global const float*)tab[3],
+                    (global char*)tab[1], 0, n_kh, n_vh, ldx, count, count, grp, qs, ks, red, tile, 0);
+    global const float* rw = raw + (ulong)li * capacity * cn;
+    for (uint c = grp * S8_DECODE_THREADS + LID; c < cn; c += groups * S8_DECODE_THREADS)
+        conv_commit_channel((global float*)tab[0], rw, cn, count, c);
 }
 
 // ---- reference ternary products on the "t1" layout (pc/convert_27b.py LAYOUT_T1) --------------------------------
