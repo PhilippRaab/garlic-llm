@@ -327,6 +327,8 @@ static int load_kernels(Engine* e, const char* dir) {
     uint64_t text = gpu_alloc(e, text_size);
     memcpy((void*)(uintptr_t)text, d + 12 + n * 52, text_size);
     e->nk = 0;
+    if (n > sizeof(e->k) / sizeof(e->k[0]))
+        say("WARNING: kernels.bin has %u kernels, truncating to %zu", n, sizeof(e->k) / sizeof(e->k[0]));
     for (uint32_t i = 0; i < n && i < sizeof(e->k) / sizeof(e->k[0]); i++) {
         const uint8_t* r = d + 12 + i * 52;
         GpuKernel* k = &e->k[e->nk++];
@@ -2747,6 +2749,7 @@ static void t27_tune_shape(Engine* e, uint32_t idx, uint32_t req_rows) {
     while ((uint64_t)3 * R_time > pf_a_floats) R_time = (R_time / 2) & ~63u;
     if (!R_time) return;
     uint64_t w = W(e, idx), bits = 0;
+    if (!w) return;
     for (int i = 0; i < e->n_signs; i++)
         if (e->sign_w[i] == K) bits = e->had_bits + (uint64_t)e->sign_bits_off[i] * 4;
     if (!bits) return;
@@ -2847,12 +2850,10 @@ static void t27_tune_shape(Engine* e, uint32_t idx, uint32_t req_rows) {
 
 static void t27_tune(Engine* e) {
     if (!e->t27 || !e->k_tl4x[0]) return;
-    for (uint32_t i = 0; i < e->n_tensors; i++)
-        if (e->t[i].fmt == 20) t27_tune_shape(e, i, 0);
-    if (e->mtp_use)
-        for (uint32_t i = e->n_tensors + e->ext_recs; i < e->n_tensors + e->ext_recs + e->mtp_recs; i++)
-            if (e->t[i].fmt == 20) t27_tune_shape(e, i, 0);
-    if (e->head_idx < e->n_tensors && e->t[e->head_idx].fmt == 20 && e->t[e->head_idx].rows > 65536)
+    uint32_t total = e->n_tensors + e->ext_recs + (e->mtp_use ? e->mtp_recs : 0);
+    for (uint32_t i = 0; i < total; i++)
+        if (e->t[i].fmt == 20 && W(e, i)) t27_tune_shape(e, i, 0);
+    if (e->head_idx < total && e->t[e->head_idx].fmt == 20 && W(e, e->head_idx) && e->t[e->head_idx].rows > 65536)
         t27_tune_shape(e, e->head_idx, 65536);
 }
 
