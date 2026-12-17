@@ -200,7 +200,7 @@ int spec_init(Engine* e, const char* dir) {
                 s->fast &= ~FAST_COMMIT;
         }
     }
-    s->theta = e->neo ? 0.35f : 0.5f;   // Neo: lower theta (0.35) since 6-row swar_mv6 verify is nearly free; K 5 Neo / 2 Base
+    s->theta = 0.5f;   // K up to 5 on Neo (2 on Base); theta=0.50 drafts 4-5 on high-confidence code/tools and stops early on prose
     s->kmax = e->neo ? 5 : 2;
     {   // /data/garlic_spec.txt: "<kmax> <theta>" (kmax 0 = off)
         char* f = (char*)read_file("/data/garlic_spec.txt", &sz);
