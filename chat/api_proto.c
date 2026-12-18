@@ -424,6 +424,104 @@ int api_message(const JNode* pool, int msg, char* role, size_t rcap, Sb* out) {
     return 0;
 }
 
+// ---- images in messages -------------------------------------------------------------------------------------------
+
+static int b64v(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+size_t api_base64_decode(const char* in, size_t n, uint8_t* out) {
+    uint32_t acc = 0;
+    int bits = 0, pad = 0;
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = in[i];
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+        if (c == '=') {
+            pad++;
+            continue;
+        }
+        int v = b64v(c);
+        if (v < 0 || pad) return (size_t)-1;   // a bad character, or data after the padding
+        acc = acc << 6 | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[k++] = (uint8_t)(acc >> bits);
+        }
+    }
+    if (pad > 2 || bits >= 6 || (acc & ((1u << bits) - 1))) return (size_t)-1;   // a lone char, or stray low bits
+    return k;
+}
+
+int api_image_sniff(const uint8_t* p, size_t n) {
+    if (n >= 8 && !memcmp(p, "\x89PNG\r\n\x1a\n", 8)) return API_IMG_PNG;
+    if (n >= 3 && p[0] == 0xFF && p[1] == 0xD8 && p[2] == 0xFF) return API_IMG_JPEG;
+    if (n >= 6 && (!memcmp(p, "GIF87a", 6) || !memcmp(p, "GIF89a", 6))) return API_IMG_GIF;
+    if (n >= 14 && p[0] == 'B' && p[1] == 'M') return API_IMG_BMP;
+    return API_IMG_NONE;
+}
+
+static int str_is(const JNode* pool, int node, const char* z) {
+    size_t n = strlen(z);
+    return node >= 0 && pool[node].type == J_STR && pool[node].slen == n && !memcmp(pool[node].s, z, n);
+}
+
+int api_is_image_part(const JNode* pool, int part) {
+    int t = json_get(pool, part, "type");
+    if (t >= 0) return str_is(pool, t, "image_url");
+    return json_get(pool, part, "image_url") >= 0;
+}
+
+int api_image_part(const JNode* pool, int part, Sb* bytes, int* kind, const char** err) {
+    int iu = json_get(pool, part, "image_url");
+    int u = iu >= 0 && pool[iu].type == J_OBJ ? json_get(pool, iu, "url") : iu;
+    if (u < 0 || pool[u].type != J_STR) {
+        *err = "An image_url part needs 'image_url': {'url': 'data:image/...;base64,...'}.";
+        return -1;
+    }
+    Sb url;
+    sb_init(&url);
+    json_str_sb(pool, u, &url);   // decoded: some encoders write the base64 '/' as "\/"
+    int rc = -1;
+    const char* p = url.p ? url.p : "";
+    size_t n = url.n;
+    const char* comma = memchr(p, ',', n);
+    if (url.oom) {
+        *err = "Out of memory.";
+    } else if ((n >= 7 && !strncmp(p, "http://", 7)) || (n >= 8 && !strncmp(p, "https://", 8))) {
+        *err = "Image URLs are not fetched (the console works offline): send the image inline as "
+               "'data:image/png;base64,...'.";
+    } else if (n < 11 || strncmp(p, "data:image/", 11) || !comma || comma - p < 18 ||
+               strncmp(comma - 7, ";base64", 7)) {
+        *err = "The image URL must be a base64 data URL: 'data:image/png;base64,...'.";
+    } else {
+        const char* b64 = comma + 1;
+        size_t b64n = n - (size_t)(b64 - p);
+        uint8_t* buf = malloc(b64n / 4 * 3 + 3);
+        size_t k = buf ? api_base64_decode(b64, b64n, buf) : 0;
+        if (!buf) {
+            *err = "Out of memory.";
+        } else if (k == (size_t)-1 || k == 0) {
+            *err = "The image data is not valid base64.";
+        } else if ((*kind = api_image_sniff(buf, k)) == API_IMG_NONE) {
+            *err = "Unsupported image format: send PNG, JPEG, GIF or BMP.";
+        } else {
+            sb_add(bytes, (const char*)buf, k);
+            if (bytes->oom) *err = "Out of memory.";
+            else rc = 0;
+        }
+        free(buf);
+    }
+    sb_free(&url);
+    return rc;
+}
+
 static int is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
 int api_think_switch(Sb* text) {
@@ -823,6 +921,30 @@ int api_chat_parse(const char* body, size_t len, JNode* pool, int max, ChatReque
             return -1;
         }
         req->n_messages++;
+        int content = json_get(pool, c, "content");
+        if (content < 0 || pool[content].type != J_ARR) continue;
+        for (int part = pool[content].first; part >= 0; part = pool[part].next) {
+            if (pool[part].type != J_OBJ) {
+                *err = "Each content part must be an object.";
+                return -1;
+            }
+            int type = json_get(pool, part, "type");
+            if (api_is_image_part(pool, part)) {
+                if (++req->n_images > API_MAX_IMAGES) {
+                    *err = "Too many images in one request (at most 4).";
+                    return -1;
+                }
+                Sb bytes;   // decoded only to check it; the model run decodes it again (api_run.inc)
+                int kind;
+                sb_init(&bytes);
+                int rc = api_image_part(pool, part, &bytes, &kind, err);
+                sb_free(&bytes);
+                if (rc) return -1;
+            } else if (type >= 0 && !str_is(pool, type, "text")) {
+                *err = "Unsupported content part type: only 'text' and 'image_url' are accepted.";
+                return -1;
+            }
+        }
     }
     req->messages = m;
     if (parse_tools(pool, req, err)) return -1;

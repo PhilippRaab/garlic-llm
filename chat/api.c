@@ -424,7 +424,10 @@ static int handle(int fd) {
     int r = read_request(fd, &buf, &len, &req);
     if (r == -2) {
         say("api: request refused: a body of %ld bytes, over %d", req.content_length, API_MAX_BODY);
-        reply_json_error(fd, 413, "Payload Too Large", "The request body is larger than 1 MiB, the most the API reads.",
+        char msg[128];
+        snprintf(msg, sizeof(msg), "The request body is larger than %d MiB, the most the API reads.",
+                 API_MAX_BODY >> 20);
+        reply_json_error(fd, 413, "Payload Too Large", msg,
                          "invalid_request_error", "request_too_large");
         drain(fd, req.content_length - (long)(len - req.head_len));
         return 0;

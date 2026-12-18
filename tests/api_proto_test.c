@@ -1,6 +1,7 @@
 // Host tests for chat/api_proto.c (the OpenAI-compatible API's protocol part).
 // Build and run: gcc -std=c99 -Wall -Wextra -g -fsanitize=address,undefined -I chat tests/api_proto_test.c chat/api_proto.c -o build/api_proto_test && build/api_proto_test
 // (on Windows: zig cc instead of gcc, -fsanitize=undefined only)
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -455,6 +456,75 @@ static void test_two_models(void) {
     free(pool);
 }
 
+static void test_images(void) {
+    static JNode pool[API_MAX_NODES];
+    ChatRequest req;
+    const char* err = NULL;
+    uint8_t out[64];
+    CHECK(api_base64_decode("aGVsbG8=", 8, out) == 5 && !memcmp(out, "hello", 5));
+    CHECK(api_base64_decode("aGVsbG8", 7, out) == 5);
+    CHECK(api_base64_decode("aGVs\nbG8=", 9, out) == 5);
+    CHECK(api_base64_decode("aGV*bG8=", 8, out) == (size_t)-1);
+    CHECK(api_base64_decode("aGVsbG8=x", 9, out) == (size_t)-1);
+    CHECK(api_base64_decode("a", 1, out) == (size_t)-1);
+    CHECK(api_base64_decode("", 0, out) == 0);
+    CHECK(api_image_sniff((const uint8_t*)"\x89PNG\r\n\x1a\n", 8) == API_IMG_PNG);
+    CHECK(api_image_sniff((const uint8_t*)"\xFF\xD8\xFF\xE0", 4) == API_IMG_JPEG);
+    CHECK(api_image_sniff((const uint8_t*)"RIFF....WEBP", 12) == API_IMG_NONE);
+
+#define PNG1 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    const char* ok = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is it?\"},"
+                     "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," PNG1 "\"}}]}]}";
+    CHECK(api_chat_parse(ok, strlen(ok), pool, API_MAX_NODES, &req, &err) == 0 && req.n_images == 1);
+    int m = pool[req.messages].first, c = json_get(pool, m, "content");
+    char role[16];
+    Sb s, bytes;
+    sb_init(&s);
+    CHECK(api_message(pool, m, role, sizeof(role), &s) == 0 && s.p && !strcmp(s.p, "What is it?"));
+    sb_free(&s);
+    int img = pool[pool[c].first].next, kind = 0;
+    sb_init(&bytes);
+    CHECK(api_is_image_part(pool, img) && !api_is_image_part(pool, pool[c].first));
+    CHECK(api_image_part(pool, img, &bytes, &kind, &err) == 0 && kind == API_IMG_PNG && bytes.n == 70);
+    sb_free(&bytes);
+
+    const char* ok2[] = {
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":\"data:image/jpeg;base64,\\/9j\\/4AAQ\"}]}]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpg;base64," PNG1 "\",\"detail\":\"low\"}}]}]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"no type\"}]}]}",
+    };
+    int want[] = {1, 1, 0};
+    for (int i = 0; i < 3; i++) {
+        err = NULL;
+        CHECK(api_chat_parse(ok2[i], strlen(ok2[i]), pool, API_MAX_NODES, &req, &err) == 0 && req.n_images == want[i]);
+    }
+
+    struct { const char* body; const char* says; } bad[] = {
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://x.org/a.png\"}}]}]}", "offline"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png," PNG1 "\"}}]}]}", "base64 data URL"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,@@@@\"}}]}]}", "not valid base64"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/webp;base64,UklGRiQAAABXRUJQ\"}}]}]}", "Unsupported image format"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{}}]}]}", "needs 'image_url'"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"input_audio\":{}}]}]}", "only 'text' and 'image_url'"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[\"x\"]}]}", "must be an object"},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        err = NULL;
+        CHECK(api_chat_parse(bad[i].body, strlen(bad[i].body), pool, API_MAX_NODES, &req, &err) == -1);
+        CHECK(err && strstr(err, bad[i].says));
+    }
+    Sb many;
+    sb_init(&many);
+    sb_str(&many, "{\"messages\":[{\"role\":\"user\",\"content\":[");
+    for (int i = 0; i < 5; i++) {
+        if (i) sb_str(&many, ",");
+        sb_str(&many, "{\"type\":\"image_url\",\"image_url\":\"data:image/png;base64," PNG1 "\"}");
+    }
+    sb_str(&many, "]}]}");
+    CHECK(api_chat_parse(many.p, many.n, pool, API_MAX_NODES, &req, &err) == -1 && strstr(err, "at most 4"));
+    sb_free(&many);
+}
+
 int main(void) {
     test_http();
     test_json();
@@ -467,6 +537,7 @@ int main(void) {
     test_think_text();
     test_writers();
     test_two_models();
+    test_images();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

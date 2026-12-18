@@ -26,6 +26,11 @@
 #define THINK 1002u
 #define THINK_END 1003u
 #define EOS2 1004u
+#ifdef GARLIC_VISION
+#define ENGINE_VISION_START 248053u
+#define ENGINE_VISION_END 248054u
+#define ENGINE_IMAGE_PAD 248056u
+#endif
 
 typedef struct {
     int qwen35, ctx_limit;
@@ -44,11 +49,41 @@ typedef struct {
 #endif
     uint64_t pin_cap;             // the second kept state's place (engine.h pin_*; 0: none, as without a second block)
     int pin_n;
+#ifdef GARLIC_VISION
+    int vis_ready;
+#endif
 } MockEngine;
 static MockEngine eng = {.qwen35 = 1, .ctx_limit = 4096, .eos = 1005, .eos2 = EOS2};
 static int api_snap_n;   // (main.c's)
 static int saves, restores, restored_at;   // the state copies of the mock engine, and where reading went on after one
 static int pin_saves, pin_loads;
+#ifdef GARLIC_VISION
+static int vis_enc_calls, vis_img_calls, vis_last_slot0, vis_last_lh, vis_last_lw;
+static int engine_vision_ready(const MockEngine* e) { return e->vis_ready; }
+static int engine_vision_encode(MockEngine* e, const uint8_t* bytes, size_t n, int max_pixels, float** out_rows,
+                                int* out_lh, int* out_lw) {
+    (void)max_pixels;
+    if (!bytes || n < 8) {
+        snprintf(e->error, sizeof(e->error), "bad image bytes");
+        return -1;
+    }
+    vis_enc_calls++;
+    *out_lh = 2;
+    *out_lw = 3;
+    *out_rows = (float*)calloc(2 * 3 * 4, sizeof(float));
+    if (!*out_rows) return -1;
+    return 0;
+}
+static int engine_image(MockEngine* e, int slot0, int lh, int lw, const float* rows) {
+    (void)e;
+    if (!rows || lh <= 0 || lw <= 0 || slot0 < 0) return -1;
+    vis_img_calls++;
+    vis_last_slot0 = slot0;
+    vis_last_lh = lh;
+    vis_last_lw = lw;
+    return 0;
+}
+#endif
 #ifndef GARLIC_27B
 // ---- the 9B: a mock model with a state worth keeping ---------------------------------------------------------------
 // The model's state is a hash of every id fed, in order (m_state); its attention cache the ids by position (m_kv).
@@ -2058,6 +2093,69 @@ static void test_alloc_failures(void) {
            whole, errors, silent);
 }
 
+#ifdef GARLIC_VISION
+static void test_vision_api(void) {
+    model_on = 0;
+    // 1x1 PNG in base64 (valid PNG header + data)
+    const char* png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const uint32_t sc[] = {'o' + 1, 'k' + 1, IM_END};
+    char body[1024];
+
+    // 1) Vision not ready -> 400 vision_not_available
+    eng.vis_ready = 0;
+    snprintf(body, sizeof(body),
+             "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"describe\"},"
+             "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,%s\"}}]}]}",
+             png_b64);
+    run_job(body, sc, 3);
+    CHECK(strstr(wire, "400 Bad Request") != NULL);
+    CHECK(strstr(wire, "vision_not_available") != NULL);
+
+    // 2) Vision ready -> encodes image, injects VISION_START + 6x IMAGE_PAD + VISION_END, registers engine_image
+    eng.vis_ready = 1;
+    vis_enc_calls = vis_img_calls = 0;
+    run_job(body, sc, 3);
+    CHECK(strstr(wire, "200 OK") != NULL);
+    CHECK(strstr(wire, "\"content\":\"ok\"") != NULL);
+    CHECK(vis_enc_calls == 1);
+    CHECK(vis_img_calls == 1);
+    CHECK(vis_last_lh == 2 && vis_last_lw == 3);
+    CHECK(vis_last_slot0 > 0 && api_ids[vis_last_slot0 - 1] == ENGINE_VISION_START);
+    CHECK(api_ids[vis_last_slot0] == ENGINE_IMAGE_PAD);
+    CHECK(api_ids[vis_last_slot0 + 5] == ENGINE_IMAGE_PAD);
+    CHECK(api_ids[vis_last_slot0 + 6] == ENGINE_VISION_END);
+
+    // 3) Image-only message (no text part) works
+    vis_enc_calls = vis_img_calls = 0;
+    snprintf(body, sizeof(body),
+             "{\"messages\":[{\"role\":\"user\",\"content\":["
+             "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,%s\"}}]}]}",
+             png_b64);
+    run_job(body, sc, 3);
+    CHECK(strstr(wire, "200 OK") != NULL);
+    CHECK(vis_enc_calls == 1 && vis_img_calls == 1);
+
+    // 4) Two images in one request
+    vis_enc_calls = vis_img_calls = 0;
+    snprintf(body, sizeof(body),
+             "{\"messages\":[{\"role\":\"user\",\"content\":["
+             "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,%s\"}},"
+             "{\"type\":\"text\",\"text\":\"vs\"},"
+             "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,%s\"}}]}]}",
+             png_b64, png_b64);
+    run_job(body, sc, 3);
+    CHECK(strstr(wire, "200 OK") != NULL);
+    CHECK(vis_enc_calls == 2 && vis_img_calls == 2);
+
+    // 5) Subsequent text-only turn works cleanly without vision calls
+    vis_enc_calls = vis_img_calls = 0;
+    run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}", sc, 3);
+    CHECK(strstr(wire, "200 OK") != NULL);
+    CHECK(strstr(wire, "\"content\":\"ok\"") != NULL);
+    CHECK(vis_enc_calls == 0 && vis_img_calls == 0);
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc > 1) snprintf(conv_prefix, sizeof(conv_prefix), "%s/" TEST_CONV_NAME, argv[1]);
     test_utf8();
@@ -2109,6 +2207,9 @@ int main(int argc, char** argv) {
         test27_rings_needed();
         model_on = 0;
         snap_room(0);
+#endif
+#ifdef GARLIC_VISION
+        test_vision_api();
 #endif
         test_alloc_failures();
         CHECK(pos_errors == 0);           // every token went in at the position after the one before

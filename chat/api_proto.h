@@ -32,7 +32,11 @@ typedef struct {
     size_t head_len;            // bytes of head (up to and including the blank line), once the head is whole
 } HttpRequest;
 
+#ifdef GARLIC_VISION
+#define API_MAX_BODY (8 << 20)    // 8 MiB when vision is enabled (base64 camera/phone JPEGs)
+#else
 #define API_MAX_BODY (1 << 20)    // the largest body the API reads (1 MiB)
+#endif
 // Returns 1 when buf holds a whole request, 0 when more bytes are needed, -1 on a malformed request, or -2 if its
 // Content-Length is over API_MAX_BODY (req->content_length says how much the client sends).
 int api_http_parse(const char* buf, size_t len, HttpRequest* req);
@@ -64,8 +68,26 @@ int json_get(const JNode* pool, int obj, const char* key);
 // Appends the decoded text of a string node to out (escapes, \uXXXX and surrogate pairs turned into UTF-8).
 void json_str_sb(const JNode* pool, int node, Sb* out);
 // The text of one chat message: its role (copied into role, NUL-terminated) and its content into out. Content may be
-// a string or an array of parts (their "text" parts are joined). Returns 0, or -1 if the message is malformed.
+// a string or an array of parts (their "text" parts are joined; image parts are read with api_image_part).
+// Returns 0, or -1 if the message is malformed.
 int api_message(const JNode* pool, int msg, char* role, size_t rcap, Sb* out);
+
+// ---- images in messages (vision) ----------------------------------------------------------------------------------
+// A content part {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}} (image_url may also be the
+// URL string itself). Only data: URLs: the console answers offline, so http(s) URLs are refused, never fetched.
+enum { API_IMG_NONE, API_IMG_PNG, API_IMG_JPEG, API_IMG_GIF, API_IMG_BMP };
+#define API_MAX_IMAGES 4
+
+// Standard base64 (padding optional, whitespace skipped) into out (room for n * 3 / 4 bytes). Returns the byte
+// count, or (size_t)-1 if in is not base64.
+size_t api_base64_decode(const char* in, size_t n, uint8_t* out);
+// The format from the first bytes (API_IMG_NONE if none the decoder reads).
+int api_image_sniff(const uint8_t* p, size_t n);
+// 1 if part (a content part object) is an image part, 0 if not.
+int api_is_image_part(const JNode* pool, int part);
+// Decodes an image part's data URL into bytes (appended) and its format into *kind. Returns 0, or -1 with the
+// reason in err (a fixed string, for the 400 answer).
+int api_image_part(const JNode* pool, int part, Sb* bytes, int* kind, const char** err);
 // The reasoning switch a user message may end with: "/think" asks for reasoning in this reply, "/no_think" (or
 // "/nothink") for none. It is taken out of text, with the spaces before it. Returns 1, 0, or -1 if there is none.
 int api_think_switch(Sb* text);
@@ -159,6 +181,7 @@ typedef struct {
     // or reasoning_effort ("none" and "minimal" mean 0); -1 if none of them (the console's own setting decides).
     int think;
     char model[64];             // the request's "model" (cut to 63 bytes), "" if it has none
+    int n_images;               // image parts over all messages (each one checked: data URL, base64, known format)
 } ChatRequest;
 
 // Whether a request's "model" names a model: its id, in any case, or any text that holds the model's tag ("27b") in

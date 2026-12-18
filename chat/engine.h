@@ -12,6 +12,17 @@
 #if !defined(GARLIC_4B)   // (the 27B: its own head and code, engine_spec27.inc; off unless the engine loads it)
 #define GARLIC_SPEC 1
 #endif
+#if defined(GARLIC_VISION) && (defined(GARLIC_4B) || defined(GARLIC_27B))
+#error "GARLIC_VISION is for the 9B (Qwen3.5-9B / Ornith-1.5-9B vision tower)"
+#endif
+#ifdef GARLIC_VISION
+#include <stddef.h>
+#include "mrope.h"
+#define ENGINE_MAX_IMAGES 16       // images in one conversation (KV cache)
+#define ENGINE_IMAGE_PAD 248056u   // <|image_pad|>
+#define ENGINE_VISION_START 248053u
+#define ENGINE_VISION_END 248054u
+#endif
 
 typedef struct {
     char name[32];
@@ -198,6 +209,20 @@ typedef struct {
     volatile uint32_t* label;
     volatile uint64_t* stamps;
     uint64_t model, rope, layer_cache, attn_part;
+#ifdef GARLIC_VISION
+    uint64_t rope_mm;
+    int mm_on, nmm;
+    MmImage mm[ENGINE_MAX_IMAGES];
+    int vis_ready;
+    char vis_weights_path[256];
+    char vis_kernels_path[256];
+    char vis_idx_path[256];
+    uint32_t vis_depth, vis_hidden, vis_heads, vis_mlp_pad, vis_mlp_true;
+    uint32_t vis_patch, vis_temporal, vis_merge, vis_pos_side, vis_out_hidden, vis_in_ch;
+    uint32_t vis_n_tensors;
+    Tensor* vis_t;
+    double vis_last_ms, vis_last_disk_ms;
+#endif
     uint64_t *kc, *vc;            // per layer: KV cache (full attention) or conv state / delta-rule state (DeltaNet)
     uint64_t conv_n, state_bytes;
     // Qwen3.5: each full layer's cache is two halves (ATTN_SPLIT in shaders/attn.h); the second halves of all the
@@ -435,6 +460,13 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
 #define ENGINE_RUN_CONT 1   // the piece continues one that ended at pos0: no small first batch (PF_FIRST)
 int engine_run_ex(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed,
                   uint32_t* next, int flags);
+#ifdef GARLIC_VISION
+int engine_image(Engine* e, int slot0, int lh, int lw, const float* rows);
+int engine_vision_init(Engine* e, const char* assets_dir);
+int engine_vision_ready(const Engine* e);
+int engine_vision_encode(Engine* e, const uint8_t* img_bytes, size_t img_len, int max_pixels,
+                         float** out_rows, int* out_lh, int* out_lw);
+#endif
 // Test aid: one pass of n rows as the prompt's batches run it (the last row's logits, temperature 0)
 int engine_rows_pass(Engine* e, const uint32_t* tokens, int n, int pos0, uint32_t* next);
 // The token id of an lm_head row (rows are ids unless lm_head is trimmed: Engine.ids), and the row of a token id

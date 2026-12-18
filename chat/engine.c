@@ -585,6 +585,11 @@ layout:;   // (again from here with 16K when 32K leaves too little)
                 rope[(uint64_t)p * e->rope_dim + half + i] = (float)sin(ang);
             }
     }
+#ifdef GARLIC_VISION
+    // M-RoPE table (same size as rope; filled on demand when an image is registered via engine_image)
+    e->rope_mm = e->rope_free ? 0 : gpu_alloc(e, (uint64_t)e->max_seq * e->rope_dim * 4);
+    e->mm_on = e->nmm = 0;
+#endif
     // (the 27B: 6 query heads per kv head, which only the long-context attention takes: engine_attn.inc)
     uint32_t gqa_max = e->t27 && attn_long_ok(e) ? 6 : 4;
     if (e->win && (!attn_long_w_ok(e) || e->pf_rows > 64)) {
@@ -995,6 +1000,109 @@ static int fetch_row(Engine* e, uint32_t tok, float* dst) {
     return 0;
 }
 
+// ---- images (GARLIC_VISION) ----------------------------------------------------------------------------------------
+#ifdef GARLIC_VISION
+static int mm_end(const MmImage* m) { return m->slot0 + mrope_tokens(m); }
+
+// rope_mm rows from slot `from` on, for the images now listed (all rows if it was not in use); off without images.
+static void mm_refill(Engine* e, int from) {
+    if (!e->mm_on) from = 0;
+    e->mm_on = e->nmm > 0;
+    if (e->mm_on && e->rope_mm && e->rope)
+        mrope_fill((float*)(uintptr_t)e->rope_mm, (const float*)(uintptr_t)e->rope, e->rope_dim, e->rope_theta, e->mm,
+                   e->nmm, from < 0 ? 0 : from, (int)e->max_seq);
+    __asm__ volatile("sfence" ::: "memory");
+}
+
+int engine_image(Engine* e, int slot0, int lh, int lw, const float* rows) {
+    if (!e->qwen35 || !e->cpu_embed || !e->rope_mm) {
+        fail(e, "images need the 9B model");
+        return -1;
+    }
+    if (lh < 1 || lw < 1 || !rows || slot0 < 0 || slot0 + lh * lw > (int)e->ctx_limit) {
+        fail(e, "image does not fit (slot %d, %d x %d tokens)", slot0, lh, lw);
+        return -1;
+    }
+    int from = slot0, k = 0;
+    while (k < e->nmm && mm_end(&e->mm[k]) <= slot0) k++;
+    if (k < e->nmm && e->mm[k].slot0 < from) from = e->mm[k].slot0;
+    e->nmm = k;   // images at slot0 or later are replaced
+    if (e->nmm == ENGINE_MAX_IMAGES) {
+        mm_refill(e, from);
+        fail(e, "too many images in the conversation (%d)", ENGINE_MAX_IMAGES);
+        return -1;
+    }
+    e->mm[e->nmm++] = (MmImage){slot0, lh, lw, rows};
+    mm_refill(e, from);
+    return 0;
+}
+
+// Before a run of n tokens at pos0: committed images overwritten by [pos0, ...) are dropped; pending images
+// (rows != NULL) overlapping [pos0, pos0 + n) must match <|image_pad|> tokens at every overlapping slot.
+static int mm_begin(Engine* e, const uint32_t* tokens, int n, int pos0) {
+    int kept = 0, from = (int)e->max_seq;
+    for (int k = 0; k < e->nmm; k++) {
+        MmImage m = e->mm[k];
+        if (!m.rows && mm_end(&m) > pos0) {
+            if (m.slot0 < from) from = m.slot0 > pos0 ? m.slot0 : pos0;
+            continue;
+        }
+        e->mm[kept++] = m;
+    }
+    e->nmm = kept;
+    if (from < (int)e->max_seq) mm_refill(e, from);
+    for (int k = 0; k < e->nmm; k++) {
+        const MmImage* m = &e->mm[k];
+        if (!m->rows) continue;
+        int lo = m->slot0 > pos0 ? m->slot0 : pos0;
+        int hi = mm_end(m) < pos0 + n ? mm_end(m) : pos0 + n;
+        for (int s = lo; s < hi; s++) {
+            if (tokens[s - pos0] != ENGINE_IMAGE_PAD) {
+                fail(e, "image at slot %d is not on <|image_pad|> tokens of this run (slot %d)", m->slot0, s);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+// After a run ending at end_pos: pending images completely written (end_pos >= mm_end) become committed (rows = NULL).
+// On error (!ok), drop all still-pending images and refill rope_mm.
+static void mm_end_run(Engine* e, int end_pos, int ok) {
+    int first_pending = 0;
+    while (first_pending < e->nmm && !e->mm[first_pending].rows) first_pending++;
+    if (first_pending == e->nmm) return;
+    if (ok) {
+        for (int k = first_pending; k < e->nmm; k++)
+            if (e->mm[k].rows && end_pos >= mm_end(&e->mm[k])) e->mm[k].rows = NULL;
+        return;
+    }
+    int from = e->mm[first_pending].slot0;
+    e->nmm = first_pending;
+    mm_refill(e, from);
+}
+#define ROPE(e) ((e)->mm_on ? (e)->rope_mm : (e)->rope)
+#else
+#define ROPE(e) ((e)->rope)
+#endif
+
+// The input row of the token at KV slot `slot`: an image's row (GARLIC_VISION) or its embedding.
+static int embed_row(Engine* e, uint32_t tok, int slot, float* dst) {
+#ifdef GARLIC_VISION
+    for (int k = e->nmm - 1; k >= 0; k--) {
+        const MmImage* m = &e->mm[k];
+        if (!m->rows) continue;
+        if (slot >= m->slot0 && slot < mm_end(m)) {
+            memcpy(dst, m->rows + (size_t)(slot - m->slot0) * e->hidden, (size_t)e->hidden * 4);
+            return 0;
+        }
+    }
+#else
+    (void)slot;
+#endif
+    return fetch_row(e, tok, dst);
+}
+
 uint64_t engine_kv_lend(Engine* e, uint64_t* size) {
     if (!e->kv_hi) return *size = 0, 0;
     e->ctx_limit = e->lend_ctx;
@@ -1013,6 +1121,10 @@ void engine_reset(Engine* e) {
     __asm__ volatile("sfence" ::: "memory");
 #ifdef GARLIC_SPEC
     spec_reset(e);
+#endif
+#ifdef GARLIC_VISION
+    e->nmm = 0;
+    mm_refill(e, 0);
 #endif
 }
 
@@ -1250,7 +1362,7 @@ static void step(Engine* e, uint32_t pos, uint32_t forced, uint32_t slot, int sa
             // (a smaller cache is written by attn_long_qk)
             if (!attn_long_qk(e, e->qkv, e->t[b + 4].rows, W(e, b + 2), W(e, b + 3), kc, vc, e->tq_split, pos, 1))
                 dispatch(e, e->k_qk_tq,
-                         args(e, "pppppppuuufp", e->qkv, W(e, b + 2), W(e, b + 3), e->rope, kc, vc, e->tq_tab, pos,
+                         args(e, "pppppppuuufp", e->qkv, W(e, b + 2), W(e, b + 3), ROPE(e), kc, vc, e->tq_tab, pos,
                               e->n_heads, e->n_kv, (double)e->eps, e->tq_split),
                          e->n_heads + 2 * e->n_kv, 64);
             if (!attn_long(e, e->qkv, 0, kc, vc, e->tq_split, pos, 1, e->attn, 0)) {
@@ -1264,9 +1376,9 @@ static void step(Engine* e, uint32_t pos, uint32_t forced, uint32_t slot, int sa
         } else {
             // (Qwen3.5: one more argument, where the second half of the cache is)
             dispatch(e, e->k_qk,
-                     e->qwen35 ? args(e, "ppppppuuufp", e->qkv, W(e, b + 2), W(e, b + 3), e->rope, kc, vc, pos,
+                     e->qwen35 ? args(e, "ppppppuuufp", e->qkv, W(e, b + 2), W(e, b + 3), ROPE(e), kc, vc, pos,
                                       e->n_heads, e->n_kv, (double)e->eps, e->kv_split)
-                               : args(e, "ppppppuuuf", e->qkv, W(e, b + 2), W(e, b + 3), e->rope, kc, vc, pos,
+                               : args(e, "ppppppuuuf", e->qkv, W(e, b + 2), W(e, b + 3), ROPE(e), kc, vc, pos,
                                       e->n_heads, e->n_kv, (double)e->eps),
                      e->n_heads + 2 * e->n_kv, 64);
             // a context of one block is finished by attn_part itself
@@ -1457,7 +1569,7 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
                 // all the rows' norms + RoPE + cache in one dispatch (verify.h: row r at pos0 + r, each row's cache
                 // block of its own position, so a batch crossing an 8192 boundary needs no splitting)
                 dispatch(e, e->k_qk_tqr,
-                         args(e, "puppppppuuufp", e->pf_a, ld, W(e, b + 2), W(e, b + 3), e->rope, kc, vc, e->tq_tab,
+                         args(e, "puppppppuuufp", e->pf_a, ld, W(e, b + 2), W(e, b + 3), ROPE(e), kc, vc, e->tq_tab,
                               pos0, e->n_heads, e->n_kv, (double)e->eps, e->tq_split),
                          G * n, 64);
                 qk_done = 1;
@@ -1466,12 +1578,12 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
                 uint64_t q = e->pf_a + (uint64_t)r * ld * 4;
                 if (e->tq)
                     dispatch(e, e->k_qk_tq,
-                             args(e, "pppppppuuufp", q, W(e, b + 2), W(e, b + 3), e->rope, kc, vc, e->tq_tab, pos0 + r,
+                             args(e, "pppppppuuufp", q, W(e, b + 2), W(e, b + 3), ROPE(e), kc, vc, e->tq_tab, pos0 + r,
                                   e->n_heads, e->n_kv, (double)e->eps, e->tq_split),
                              G, 64);
                 else
                     dispatch(e, e->k_qk,
-                             args(e, "ppppppuuufp", q, W(e, b + 2), W(e, b + 3), e->rope, kc, vc, pos0 + r, e->n_heads,
+                             args(e, "ppppppuuufp", q, W(e, b + 2), W(e, b + 3), ROPE(e), kc, vc, pos0 + r, e->n_heads,
                                   e->n_kv, (double)e->eps, e->kv_split),
                              G, 64);
             }
@@ -1954,8 +2066,8 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
 // prefill too: it runs on the piece that ends the prompt, whose positions are the ones the first drafts follow.
 // (The head's carry at that piece's start is not the prompt's -- as when it starts again mid-conversation after
 // voice mode: the first drafts keep fewer tokens, the distribution is the verifier's either way.)
-int engine_run_ex(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed,
-                  uint32_t* next, int flags) {
+static int run_tokens_ex(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed,
+                         uint32_t* next, int flags) {
     int sample = next != NULL;
     if (pos0 + n > (int)e->max_seq || pos0 + n > (int)e->ctx_limit) {
         fail(e, "context full (%d tokens)", pos0 + n);
@@ -1984,7 +2096,7 @@ int engine_run_ex(Engine* e, const uint32_t* tokens, int n, int pos0, float temp
     ((i) == 0 && !(flags & ENGINE_RUN_CONT) && n > PF_FIRST ? PF_FIRST : n - (i) < (int)e->pf_rows ? n - (i) : (int)e->pf_rows)
         uint64_t rowb = (uint64_t)e->hidden * 4;
         for (int i = 0; e->cpu_embed && i < PF_SIZE(0); i++)
-            if (fetch_row(e, tokens[i], (float*)(uintptr_t)(e->staging + (uint64_t)i * rowb))) return -1;
+            if (embed_row(e, tokens[i], pos0 + i, (float*)(uintptr_t)(e->staging + (uint64_t)i * rowb))) return -1;
         for (int i0 = 0, c = 0, k; i0 < n; i0 += k, c ^= 1) {
             k = PF_SIZE(i0);
             int i1 = i0 + k, k1 = i1 < n ? PF_SIZE(i1) : 0;
@@ -1998,7 +2110,7 @@ int engine_run_ex(Engine* e, const uint32_t* tokens, int n, int pos0, float temp
             if (submit_go(e)) return -1;
             uint64_t next_stage = e->staging + (uint64_t)(c ^ 1) * e->pf_rows * rowb;
             for (int i = 0; e->cpu_embed && i < k1; i++)
-                if (fetch_row(e, tokens[i1 + i], (float*)(uintptr_t)(next_stage + (uint64_t)i * rowb))) {
+                if (embed_row(e, tokens[i1 + i], pos0 + i1 + i, (float*)(uintptr_t)(next_stage + (uint64_t)i * rowb))) {
                     submit_wait(e);
                     return -1;
                 }
@@ -2019,7 +2131,7 @@ int engine_run_ex(Engine* e, const uint32_t* tokens, int n, int pos0, float temp
         begin(e);
         if (e->cpu_embed)
             for (int i = i0; i < i1; i++)
-                if (fetch_row(e, tokens[i], (float*)(uintptr_t)(e->staging + (uint64_t)(i - i0) * e->hidden * 4)))
+                if (embed_row(e, tokens[i], pos0 + i, (float*)(uintptr_t)(e->staging + (uint64_t)(i - i0) * e->hidden * 4)))
                     return -1;
         for (int i = i0; i < i1; i++)
             step(e, pos0 + i, tokens[i], (uint32_t)(i - i0), sample && i == n - 1, inv_temp, seed);
@@ -2032,6 +2144,21 @@ int engine_run_ex(Engine* e, const uint32_t* tokens, int n, int pos0, float temp
     if (e->t27 && t27_rare(e, inv_temp, seed, inv_temp > 0.0f ? 2.9957f / inv_temp : 0.0f)) return -1;
     *next = engine_token_of(e, e->last_row);
     return 0;
+}
+
+int engine_run_ex(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed,
+                  uint32_t* next, int flags) {
+#ifdef GARLIC_VISION
+    if (mm_begin(e, tokens, n, pos0)) {
+        mm_end_run(e, pos0 + n, 0);
+        return -1;
+    }
+    int r = run_tokens_ex(e, tokens, n, pos0, temperature, seed, next, flags);
+    mm_end_run(e, pos0 + n, r == 0);
+    return r;
+#else
+    return run_tokens_ex(e, tokens, n, pos0, temperature, seed, next, flags);
+#endif
 }
 
 // For each matrix shape of the model, time the product kernels of shaders/prefill.h for batches of 32 and of 16
@@ -2960,4 +3087,8 @@ void spec_follow(Engine* e, int pos) {
     g_spec.drafted = 0;
     g_spec.pbase = pos > 0 ? (uint32_t)pos : 0;
 }
+#endif
+
+#ifdef GARLIC_VISION
+#include "engine_vision.inc"
 #endif

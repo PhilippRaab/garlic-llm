@@ -2480,6 +2480,9 @@ static void api_chat_end(void) {
 }
 
 #include "api_run.inc"   // the OpenAI-compatible API's jobs on the model (api.c serves the requests)
+#ifdef GARLIC_VISION
+#include "vision_test.inc"
+#endif
 
 // ---- the dictation model -----------------------------------------------------------------------------------------
 // Parakeet knows 25 European languages and is the more accurate in them. Nemotron 3.5 ASR takes the spoken language as
@@ -3067,6 +3070,10 @@ int main(void) {
     const char* eng_assets = ASSETS;
 #endif
     if (engine_init(&eng, eng_assets, loading, (void*)tr(S_LOADING_MODEL))) show_error(eng.error);
+#ifdef GARLIC_VISION
+    engine_vision_init(&eng, eng_assets);
+    vision_test();
+#endif
     say("language model ready; GPU memory used %u of %u MiB; context cache %s, %u tokens (%u while voice mode "
         "borrows %u MiB)", (unsigned)(eng.next >> 20), (unsigned)(eng.mem_size >> 20),
         eng.tq ? "TurboQuant 4-bit" : "fp16 k + int8 v", eng.max_seq, eng.lend_ctx, (unsigned)(eng.kv_split >> 20));

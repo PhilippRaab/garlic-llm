@@ -62,6 +62,75 @@
 static uint32_t api_ids[API_IDS];        // the prompt of a job
 static uint32_t api_snap_ids[API_IDS];   // the ids the saved state stands for (api_snap_n of them, main.c)
 static int api_sys_end;                  // where the prompt's first system message ends (api_prompt; 0: it has none)
+#ifdef GARLIC_VISION
+typedef struct {
+    int slot0, lh, lw;
+    float* rows;
+} ApiImg;
+static ApiImg api_imgs[API_MAX_IMAGES];
+static int api_n_imgs;
+static void api_imgs_free(void) {
+    for (int i = 0; i < api_n_imgs; i++) free(api_imgs[i].rows);
+    api_n_imgs = 0;
+}
+static int api_encode_text(uint32_t* ids, int n, int max, const char* text);
+// Whether message node m has a J_ARR content containing at least one image_url part.
+static int api_msg_has_image(const JNode* pool, int m) {
+    int c = json_get(pool, m, "content");
+    if (c < 0 || pool[c].type != J_ARR) return 0;
+    for (int p = pool[c].first; p >= 0; p = pool[p].next)
+        if (api_is_image_part(pool, p)) return 1;
+    return 0;
+}
+// Encode a multimodal content array into api_ids[n..cap), encoding each image via engine_vision_encode.
+// Returns new n, or -2 (too long), -4 (OOM), -5 (vision encode failed).
+static int api_encode_mm_content(const JNode* pool, int m, int n, int cap) {
+    int c = json_get(pool, m, "content");
+    for (int p = pool[c].first; p >= 0; p = pool[p].next) {
+        if (api_is_image_part(pool, p)) {
+            if (api_n_imgs >= API_MAX_IMAGES) return -5;
+            Sb bytes;
+            int kind = 0;
+            const char* ierr = NULL;
+            sb_init(&bytes);
+            if (api_image_part(pool, p, &bytes, &kind, &ierr) || bytes.oom) {
+                int oom = bytes.oom;
+                sb_free(&bytes);
+                return oom ? -4 : -5;
+            }
+            float* rows = NULL;
+            int lh = 0, lw = 0;
+            int rc = engine_vision_encode(&eng, (const uint8_t*)bytes.p, bytes.n, 0, &rows, &lh, &lw);
+            sb_free(&bytes);
+            if (rc != 0) return -5;
+            int n_tok = lh * lw;
+            if (n + n_tok + 2 > cap) {
+                free(rows);
+                return -2;
+            }
+            api_ids[n++] = ENGINE_VISION_START;
+            api_imgs[api_n_imgs++] = (ApiImg){n, lh, lw, rows};
+            for (int k = 0; k < n_tok; k++) api_ids[n++] = ENGINE_IMAGE_PAD;
+            api_ids[n++] = ENGINE_VISION_END;
+        } else {
+            int t = json_get(pool, p, "text");
+            if (t >= 0 && pool[t].type == J_STR) {
+                Sb txt;
+                sb_init(&txt);
+                json_str_sb(pool, t, &txt);
+                if (txt.oom) {
+                    sb_free(&txt);
+                    return -4;
+                }
+                if (txt.p && txt.n) n = api_encode_text(api_ids, n, cap, txt.p);
+                sb_free(&txt);
+                if (n >= cap) return -2;
+            }
+        }
+    }
+    return n;
+}
+#endif
 #define API_PIN_MIN 256                  // the shortest instructions worth a state of their own
 static uint32_t api_pin_ids[API_IDS];    // the ids the second state stands for
 static int api_pin_n;                    // how many (0: none); the engine's pin_n says whether it still stands
@@ -262,6 +331,9 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
     *think_switch = -1;
     *tool_turn = 0;
     api_sys_end = 0;
+#ifdef GARLIC_VISION
+    api_imgs_free();
+#endif
     // the question this reply answers: the last user message that is not only tool results
     for (int m = pool[cr->messages].first; m >= 0; m = pool[m].next, i++) {
         Sb c;
@@ -368,6 +440,17 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
                 if (n < cap) api_ids[n++] = THINK_END;
                 n = encode_into(api_ids, n, cap, "\n\n");
             }
+#ifdef GARLIC_VISION
+            if (cr->n_images > 0 && api_msg_has_image(pool, m)) {
+                n = api_encode_mm_content(pool, m, n, cap);
+                if (n < 0) {
+                    sb_free(&content);
+                    sb_free(&calls);
+                    sb_free(&reasoning);
+                    return n;
+                }
+            } else
+#endif
             if (content.p) {
                 if (!has_tools && i == 0 && api_role_is(role, "system"))
                     n = api_encode_sys_cached(api_ids, n, cap, content.p, content.n);
@@ -685,27 +768,43 @@ static int api_read_prompt(int fd, int n, int head, int tool_turn, float temp, i
     int same = 0, hit = 0;
     while (same < api_snap_n && same < head && api_ids[same] == api_snap_ids[same]) same++;
     *cached = 0;
+#ifdef GARLIC_VISION
+    int has_imgs = api_n_imgs > 0;
+    int first_img = has_imgs ? api_imgs[0].slot0 : head;
+#else
+    int has_imgs = 0;
+#endif
 #ifdef GARLIC_27B
     // (the engine's park must still stand for those ids: anything that wrote before it or past its floor dropped it)
-    if (api_snap_n > 0 && same == api_snap_n && eng.park_n == api_snap_n && engine_park_load(&eng) == 0) {
+    if (!has_imgs && api_snap_n > 0 && same == api_snap_n && eng.park_n == api_snap_n && engine_park_load(&eng) == 0) {
 #else
-    if (api_snap_n > 0 && same == api_snap_n && api_can_snap(0) && engine_state_copy(&eng, eng.asr.ws_begin, 0) == 0) {
+    if (!has_imgs && api_snap_n > 0 && same == api_snap_n && api_can_snap(0) &&
+        engine_state_copy(&eng, eng.asr.ws_begin, 0) == 0) {
 #endif
         *cached = api_snap_n, hit = 1;
 #ifdef GARLIC_27B
-    } else if ((*cached = api_conv_use(n, head, 0)) > 0) {
+    } else if (!has_imgs && (*cached = api_conv_use(n, head, 0)) > 0) {
         hit = 1;
 #else
-    } else if ((*cached = api_conv_use(n, head, api_pin_at(head))) > 0) {
+    } else if (!has_imgs && (*cached = api_conv_use(n, head, api_pin_at(head))) > 0) {
         hit = 1;   // (kept on the disk, further than the second state reaches: it is the first copy now)
 #endif
+#ifdef GARLIC_VISION
+    } else if ((!has_imgs || api_pin_n <= first_img) && api_pin_use(head)) {   // (system prefix still hits pin_buf!)
+#else
     } else if (api_pin_use(head)) {   // (another conversation with the same instructions)
+#endif
         api_snap_n = 0;
         *cached = api_pin_n;
     } else {
         api_snap_n = 0;
         engine_reset(&eng);
     }
+#ifdef GARLIC_VISION
+    for (int k = 0; k < api_n_imgs; k++) {
+        if (engine_image(&eng, api_imgs[k].slot0, api_imgs[k].lh, api_imgs[k].lw, api_imgs[k].rows)) return -1;
+    }
+#endif
     int from = *cached;
     if (api_sys_end > from && api_sys_end < head && api_can_pin(api_sys_end)) {   // (reading passes their end)
         int r = api_read(fd, from, api_sys_end, temp);
@@ -713,7 +812,7 @@ static int api_read_prompt(int fd, int n, int head, int tool_turn, float temp, i
         api_pin_save(api_sys_end);
         from = api_sys_end;
     }
-    int keep = head > from && head < n && api_can_snap(head);   // (a new state to keep: up to this turn's assistant)
+    int keep = !has_imgs && head > from && head < n && api_can_snap(head);   // (a new state to keep: up to this turn's assistant)
     int r = api_read(fd, from, keep ? head : n, temp);
     if (r || !keep) return r;
     // Advance the kept snapshot on tool turns too so multi-tool loops are O(1) incremental instead of O(k^2);
@@ -830,16 +929,49 @@ static void api_job(ApiJob* job) {
         else api_error(job->fd, "HTTP/1.1 500 Internal Server Error", "Out of memory.", "server_error", NULL);
         return;
     }
+    if (cr.n_images > 0) {
+#ifndef GARLIC_VISION
+        free(pool);
+        api_error(job->fd, "HTTP/1.1 400 Bad Request",
+                  "Image input is only supported on the 9B vision build.", "invalid_request_error",
+                  "vision_not_available");
+        return;
+#else
+        if (!engine_vision_ready(&eng)) {
+            free(pool);
+            api_error(job->fd, "HTTP/1.1 400 Bad Request",
+                      "Image input requires qwen3.5-9b-vis.bin (vision weights not loaded).",
+                      "invalid_request_error", "vision_not_available");
+            return;
+        }
+#endif
+    }
     int think_switch, tool_turn;
     api_oom = 0;
     int n = api_prompt(pool, &cr, &think_switch, &tool_turn);
+#ifdef GARLIC_VISION
+    if (n == -5) {
+        api_imgs_free();
+        free(pool);
+        say("api: vision encode failed: %s", eng.error);
+        api_error(job->fd, "HTTP/1.1 400 Bad Request", eng.error[0] ? eng.error : "Image encoding failed.",
+                  "invalid_request_error", "vision_encode_failed");
+        return;
+    }
+#endif
     if (n == -4 || api_oom) {
+#ifdef GARLIC_VISION
+        api_imgs_free();
+#endif
         free(pool);
         say("api: request refused: out of memory while writing its prompt");
         api_error(job->fd, "HTTP/1.1 500 Internal Server Error", "Out of memory.", "server_error", NULL);
         return;
     }
     if (n == -1 || n == -3) {
+#ifdef GARLIC_VISION
+        api_imgs_free();
+#endif
         free(pool);
         const char* why = n == -1 ? "A message is malformed: it needs a 'role', and 'content' must be a string or an "
                                     "array of parts."
@@ -850,6 +982,9 @@ static void api_job(ApiJob* job) {
         return;
     }
     if (n < 0) {
+#ifdef GARLIC_VISION
+        api_imgs_free();
+#endif
         api_too_long(job->fd, pool, &cr, -1, cr.max_tokens);
         free(pool);
         return;
@@ -878,6 +1013,9 @@ static void api_job(ApiJob* job) {
     sb_init(&text);
     n = api_turn(n, think, &cr, &text, &head);
     if (api_oom) {
+#ifdef GARLIC_VISION
+        api_imgs_free();
+#endif
         sb_free(&text);
         free(pool);
         say("api: request refused: out of memory while writing its prompt");
@@ -886,6 +1024,9 @@ static void api_job(ApiJob* job) {
     }
     if (auto_max) cr.max_tokens = (int)eng.ctx_limit - n - 2 - (think ? think_budget + 64 : 0);
     if (cr.max_tokens < 1 || n + cr.max_tokens + 2 > (int)eng.ctx_limit) {
+#ifdef GARLIC_VISION
+        api_imgs_free();
+#endif
         sb_free(&text);
         api_too_long(job->fd, pool, &cr, n, auto_max ? 0 : cr.max_tokens);
         free(pool);
@@ -910,6 +1051,9 @@ static void api_job(ApiJob* job) {
     int fd = job->fd, cached = 0;
     double tp = now();
     int read = api_read_prompt(fd, n, head, tool_turn, think ? THINK_T : (float)cr.temperature, &cached);
+#ifdef GARLIC_VISION
+    api_imgs_free();
+#endif
 #ifdef GARLIC_27B
     seed++;   // (the prompt's seed, api_read)
     if (read == 0 && !api_snap_n && eng.qwen35) {

@@ -138,7 +138,7 @@ def compile_all(b27=B27, flex=FLEX_MIB, lean="--no-lean" not in sys.argv, objdir
     config = max(p.stat().st_mtime for p in (ROOT / "chat" / "py").glob("*.h"))
     jobs = []
     for src in SOURCES:
-        model = ["-DGARLIC_4B"] if "--4b" in sys.argv else ["-DGARLIC_27B"] if b27 else []
+        model = ["-DGARLIC_4B"] if "--4b" in sys.argv else ["-DGARLIC_27B"] if b27 else ["-DGARLIC_VISION"]
         if ORNITH:
             model.append("-DGARLIC_ORNITH")
             if DUAL:

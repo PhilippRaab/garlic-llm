@@ -93,7 +93,7 @@ static inline int attn_long_qk(Engine* e, uint64_t qkv, uint32_t ld, uint64_t q_
     if (!g_attn.fmt) return 0;
     uint32_t G = e->n_heads + 2 * e->n_kv;
     dispatch(e, g_attn.qk[g_attn.fmt],
-             args(e, "puppppppuuufp", qkv, ld, q_norm, k_norm, e->rope, kc, vc, g_attn.tab, pos, e->n_heads, e->n_kv,
+             args(e, "puppppppuuufp", qkv, ld, q_norm, k_norm, ROPE(e), kc, vc, g_attn.tab, pos, e->n_heads, e->n_kv,
                   (double)e->eps, split),
              G * n, 64);
     return 1;
