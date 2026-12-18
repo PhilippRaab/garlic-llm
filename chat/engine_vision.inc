@@ -52,9 +52,12 @@ static int vis_pread_all(int fd, void* buf, size_t n, uint64_t off) {
 
 static int vis_file_ok(const char* path, uint64_t expected_size) {
     if (!path || !path[0]) return 0;
-    struct stat st;
-    if (stat(path, &st) != 0) return 0;
-    return expected_size == 0 || (uint64_t)st.st_size == expected_size;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    off_t sz = lseek(fd, 0, SEEK_END);
+    close(fd);
+    if (sz < 0) return 0;
+    return expected_size == 0 || (uint64_t)sz == expected_size;
 }
 
 static int vis_load_kernels_at(Engine* e, const char* path, VisKernels* vk) {
