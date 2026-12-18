@@ -37,6 +37,7 @@ This fork adds prefill, speculative decode, caching, and API optimizations tuned
 - **9B prefill & speculative decode:** 2D tiled SWAR GEMM (`swar_gemm16` / `swar_gemm32_s2/s4`) with startup `swar_tune`, fused `gnorm_q8` prefill, 4-way DeltaNet verify sharding (`delta_rows_vs4`), 65,535 resident GPU embedding rows (`32,768 + 32,767`), and Neo speculative decoding (`K = 3, theta = 0.35` default; `K` up to `5` configurable via `/data/garlic_spec.txt`).
 - **27B prefill & decode:** System-prompt pinning (`pin_buf`), 32K CPU `ROW_CACHE`, 36-CU Neo split tuning, batched `k_qk_tq` & fused norm/silu/sig kernels, 8-token `TERN_MVN`, DeltaNet decode sharding, and per-shape decode tuning.
 - **API & conversation caching:** Non-blocking background `conv_disk` writer (idle-debounced, abortable, 0 ms request stall), CPU tokenized system+tools prefix cache, and multi-tool incremental KV reuse.
+- **Native 9B Vision (PS4 GPU, 0 MiB permanent GPU RAM):** On-demand 27-block Qwen3.5/Ornith-1.5-9B ViT + 2×2 merger streamed (`2x` double-buffered) from `/data/ornith_dual_models/qwen3.5-9b-vis.bin` (`470.3 MiB`, q8i) through 6 zero-spill GCN kernels (`shaders/vision.cl`) with M-RoPE (`chat/mrope.h`) and OpenAI `/v1/chat/completions` `image_url` support (`data:image/jpeg|png|gif|bmp;base64,...`, up to 8 MiB body). Leaves 64K context, 65,535 embedding rows, and text/HA speeds completely untouched.
 
 ### Measured Speedup vs OG Garlic LLM (PS4 Pro)
 
@@ -48,6 +49,9 @@ This fork adds prefill, speculative decode, caching, and API optimizations tuned
 | **Interleaved follow-up (52 new)** | 0.47 s | **0.33 s** eng (`0.68 s` TTFT, `0 ms` disk) | **1.42×** eng | 17.54 s | **3.57 s** (`0.93 s` eng) | **4.9×** (**18.9×** eng) |
 | **Long prompt (2,846 tok)** | 19.28 s | **15.03 s** cold / **1.41 s** bg-disk hit | **1.28×** cold (**13.7×** disk hit) | 48.89 s | **46.25 s** (`46.1 s` eng) | **1.06×** |
 | **Decode (HA / code / prose)** | ~42–55 tok/s | **63.2–64.7** HA · **59.5** code · **41.5** prose | **~1.25–1.35×** | ~22–24 tok/s | **25.5–33.4 tok/s** | **1.15–1.40×** |
+| **Native 9B Vision (`256×256` / real-world photo)** | N/A | **1.60 s** ViT (`2.84 s` TTFT) · **2.53–2.70 s** ViT (`180–189` vis tok, `36–64 tok/s`) | **New** (`0 MiB` perm GPU) | N/A | Text-only | — |
+
+**9B Vision setup:** Generate `qwen3.5-9b-vis.bin` (`python3 pc/convert_vision.py --repo Ornith-AI/Ornith-1.5-9B --out qwen3.5-9b-vis.bin`), upload it via FTP to `/data/ornith_dual_models/qwen3.5-9b-vis.bin`, and send OpenAI `image_url` data URLs to `/v1/chat/completions`.
 
 ## Requirements
 
