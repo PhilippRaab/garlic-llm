@@ -63,7 +63,7 @@ static int vis_file_ok(const char* path, uint64_t expected_size) {
 static int vis_load_kernels_at(Engine* e, const char* path, VisKernels* vk) {
     size_t sz = 0;
     uint8_t* d = (uint8_t*)read_file(path, &sz);
-    if (!d || sz < 12 || memcmp(d, "PMKB", 4) != 0) {
+    if (!d || sz < 12 || memcmp(d, "PKRN", 4) != 0) {
         free(d);
         fail(e, "vision: cannot read %s", path);
         return -1;
